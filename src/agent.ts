@@ -203,6 +203,12 @@ export class Agent {
       for await (const raw of stream as AsyncIterable<Record<string, any>>) {
         if (deps.signal.aborted) return;
 
+        // Check errors before the delta check: a mid-stream error frame has no
+        // `choices`, and skipping it would end the turn with silence.
+        if (raw.error) {
+          throw new Error(String(raw.error.message ?? 'model error'));
+        }
+
         const delta = raw.choices?.[0]?.delta as
           | {
               content?: string | null;
@@ -234,9 +240,6 @@ export class Agent {
           }
         }
 
-        if (raw.error) {
-          throw new Error(String(raw.error.message ?? 'model error'));
-        }
       }
 
       if (spoken.trim()) conversation.push({ role: 'assistant', content: spoken });

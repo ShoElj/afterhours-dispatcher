@@ -172,6 +172,7 @@ app.get('/health', async () => ({
   model: activeModel(),
   provider: activeProvider(),
   mock: config.mockLlm,
+  commit: (process.env.RENDER_GIT_COMMIT ?? '').slice(0, 7) || 'local',
   sessions: sessionCount(),
   twilio: twilioConfigured,
   publicUrl: config.publicUrl || null,
