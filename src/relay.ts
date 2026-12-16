@@ -73,7 +73,7 @@ function clearSilence(session: Session): void {
 
 /** Dead air is the most common voice-agent failure. Prompt once, then hang up
  *  politely instead of leaving the caller listening to nothing. */
-function scheduleSilenceCheck(session: Session): void {
+function scheduleSilenceCheck(session: Session, delayMs: number = config.silencePromptMs): void {
   clearSilence(session);
   if (session.ended) return;
 
@@ -91,7 +91,7 @@ function scheduleSilenceCheck(session: Session): void {
     }
 
     endSession(session, 'caller_went_silent');
-  }, config.silencePromptMs);
+  }, delayMs);
 }
 
 function endSession(session: Session, reason: string): void {
@@ -144,7 +144,12 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     callSid,
     from,
     ws,
-    conversation: [{ role: 'developer', content: context }],
+    // Twilio speaks the TwiML welcomeGreeting and the browser demo receives the
+    // same line from the server; record it so the model knows what was said.
+    conversation: [
+      { role: 'developer', content: context },
+      { role: 'assistant', content: buildGreeting() },
+    ],
     abort: null,
     chain: Promise.resolve(),
     assistantText: '',
@@ -326,6 +331,9 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
           text: line,
           at: new Date().toISOString(),
         });
+        // Speech synthesis takes a while to read the greeting; give the caller
+        // time to answer before the standard dead-air nudge kicks in.
+        scheduleSilenceCheck(session, Math.max(config.silencePromptMs, 30_000));
       }
       break;
     }

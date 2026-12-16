@@ -13,7 +13,7 @@ import {
   stats,
   PRICING,
 } from '../src/db.js';
-import { toChatMessages } from '../src/agent.js';
+import { toChatMessages, toChatRequestMessages } from '../src/agent.js';
 
 let failures = 0;
 
@@ -127,6 +127,16 @@ const parallel = toChatMessages([
 check('parallel tool calls share one assistant message', parallel[0]?.tool_calls?.length === 2 && parallel[0]?.tool_calls?.[0]?.function?.name === 'get_service_pricing');
 check('signature stays on the first call only', parallel[0]?.tool_calls?.[0]?.extra_content?.google?.thought_signature === 's1' && parallel[0]?.tool_calls?.[1]?.extra_content === undefined);
 check('parallel tool results follow as separate tool messages', parallel.length === 3 && parallel[1]?.tool_call_id === 'p1' && parallel[2]?.tool_call_id === 'p2');
+
+console.log('\nchat request keeps one system message (Gemini drops the first otherwise)');
+const request = toChatRequestMessages('MAIN DISPATCHER PROMPT', [
+  { role: 'developer', content: 'CALLER CONTEXT: +15550100000' },
+  { role: 'assistant', content: 'Thanks for calling Northline.' },
+  { role: 'user', content: 'my sink is leaking' },
+]) as any[];
+check('exactly one system message is sent', request.filter((m) => m.role === 'system').length === 1 && request[0]?.role === 'system');
+check('main prompt and caller context are merged into it', String(request[0]?.content).includes('MAIN DISPATCHER PROMPT') && String(request[0]?.content).includes('CALLER CONTEXT: +15550100000'));
+check('prior greeting and caller turn follow in order', request.length === 3 && request[1]?.role === 'assistant' && request[2]?.role === 'user');
 
 console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`);
 process.exit(failures === 0 ? 0 : 1);

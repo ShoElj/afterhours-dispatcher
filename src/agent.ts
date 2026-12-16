@@ -261,10 +261,7 @@ export class Agent {
     instructions: string,
     signal: AbortSignal,
   ): Promise<AsyncIterable<unknown> | null> {
-    const messages: ChatMessage[] = [
-      { role: 'system', content: instructions },
-      ...toChatMessages(conversation),
-    ];
+    const messages: ChatMessage[] = toChatRequestMessages(instructions, conversation);
     const tools = toolDefs.map((tool) => ({
       type: 'function' as const,
       function: {
@@ -430,6 +427,23 @@ export class Agent {
 /* ------------------------------------------------------------------ *
  * Transcript conversion: relay items → Chat Completions messages
  * ------------------------------------------------------------------ */
+
+/**
+ * Build the Chat Completions request messages. Gemini's OpenAI-compatible
+ * endpoint ignores the FIRST system message when several are sent (we saw it
+ * drop the entire dispatcher prompt and invent another company name), so the
+ * main prompt and the leading developer/caller-context items are merged into
+ * a single system message.
+ */
+export function toChatRequestMessages(instructions: string, conversation: Item[]): ChatMessage[] {
+  const history = toChatMessages(conversation);
+  const systemParts = [instructions];
+  while (history.length > 0 && history[0]?.role === 'system') {
+    const part = history.shift()!;
+    if (typeof part.content === 'string' && part.content.trim()) systemParts.push(part.content);
+  }
+  return [{ role: 'system', content: systemParts.join('\n\n') }, ...history];
+}
 
 export function toChatMessages(conversation: Item[]): ChatMessage[] {
   const messages: ChatMessage[] = [];
