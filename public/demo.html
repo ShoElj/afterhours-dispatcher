@@ -222,11 +222,17 @@
         }
       }
       if (m.type === 'end') {
-        active = false;
         let info = {};
         try { info = JSON.parse(m.handoffData || '{}'); } catch {}
-        system('call ended · ' + (info.reason || 'done') + (info.jobId ? ' · job ' + info.jobId : ''));
-        endCall();
+        if (pending.trim()) { bubble('agent', pending.trim()); pending = ''; }
+        system(
+          (info.transferred ? 'handed to on-call manager · ' : 'call ended · ') +
+          (info.reason || 'done') +
+          (info.jobId ? ' · job ' + info.jobId : '') +
+          (info.transferred ? ' (browser demo: no human line)' : '')
+        );
+        // Let the last spoken line finish instead of cutting it off.
+        endCall(false);
       }
       if (m.type === 'error') system('error: ' + m.description);
     };
@@ -236,10 +242,10 @@
     };
   }
 
-  function endCall() {
+  function endCall(stopSpeech = true) {
     active = false;
     stopListening();
-    speechSynthesis.cancel();
+    if (stopSpeech) speechSynthesis.cancel();
     startBtn.disabled = false;
     hangupBtn.disabled = true;
     sendBtn.disabled = true;
@@ -247,6 +253,7 @@
   }
 
   startBtn.onclick = () => {
+    speechSynthesis.cancel();
     active = true;
     pending = '';
     feed.innerHTML = '';

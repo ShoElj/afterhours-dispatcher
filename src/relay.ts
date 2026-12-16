@@ -47,9 +47,14 @@ type Session = {
   bookedJobId: string | null;
   transfer: { reason: string; summary: string } | null;
   turnCount: number;
+  /** True for the /demo page: there is no PSTN leg and no human to dial. */
+  browserDemo: boolean;
 };
 
 const sessions = new Map<string, Session>();
+
+/** A spoken promise to hand off must be backed by a real handoff. */
+const TRANSFER_PROMISE = /\b(?:connecting you|transferring you|handing you (?:to|over to)|putting you through)\b/i;
 
 function nowShiftedIso(): { now: Date } {
   return { now: new Date() };
@@ -112,6 +117,7 @@ function endSession(session: Session, reason: string): void {
     handoffData: JSON.stringify({
       reason: session.transfer?.reason ?? reason,
       summary: session.transfer?.summary ?? 'Call completed by the automated dispatcher.',
+      transferred: Boolean(session.transfer),
       jobId: session.bookedJobId,
       model: agent.activeModel,
     }),
@@ -159,6 +165,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     bookedJobId: null,
     transfer: null,
     turnCount: 0,
+    browserDemo: message.customParameters?.browserDemo === 'true',
   };
 
   sessions.set(callSid, session);
@@ -267,10 +274,39 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
   session.assistantText = '';
   session.turnCount += 1;
 
+  // Gemini sometimes says "I'm connecting you" without calling the handoff
+  // tool. Honour what the caller heard: treat an explicit transfer promise as
+  // a handoff so the caller is never left waiting on an open line.
+  if (!session.transfer && heard && TRANSFER_PROMISE.test(heard)) {
+    console.warn(`[relay] spoken transfer promise without tool call; treating as handoff (${session.callSid})`);
+    session.transfer = {
+      reason: 'caller_requested_human',
+      summary: `Agent told the caller it was transferring them. Last line: ${heard}`,
+    };
+  }
+
   if (session.transfer) {
-    const line = 'One moment, connecting you now.';
-    sendText(session.ws, line, false);
-    setTimeout(() => endSession(session, session.transfer?.reason ?? 'transfer'), 900);
+    // Send the handoff line as a complete utterance so every client speaks and
+    // shows it before the end frame (Twilio dials the on-call human from the
+    // <Connect> action; the browser demo has no human line to dial).
+    const line = session.browserDemo
+      ? "I'm handing you to our on-call manager. This browser demo has no human on the line, so the call ends here."
+      : 'One moment, connecting you now.';
+    sendText(session.ws, line, true);
+    store.addTurn(session.callSid, 'agent', line);
+    publish({
+      kind: 'turn',
+      callSid: session.callSid,
+      role: 'agent',
+      text: line,
+      at: new Date().toISOString(),
+    });
+    // Browser speech synthesis needs time to read the line before the page
+    // marks the call ended.
+    setTimeout(
+      () => endSession(session, session.transfer?.reason ?? 'transfer'),
+      session.browserDemo ? 6000 : 1200,
+    );
     return;
   }
 
