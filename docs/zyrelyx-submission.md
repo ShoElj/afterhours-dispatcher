@@ -3,12 +3,15 @@
 Everything needed for the Devpost form, the Architecture & Setup Summary, and the
 technical walkthrough video. Fill the `<>` placeholders once Render is live.
 
-> **Status note (keep honest in the submission):** the dispatcher runs live in
-> the browser at `/demo` and on the console at `/`, using Gemini's free tier
-> (or the scripted mock brain with no key). The Twilio phone number is not wired
-> yet — Twilio's free trial requires a promo code for Conversation Relay — so
-> the phone path is deployed and signature-validated but not yet dialable.
-> Everything shown in the video is real; say so plainly.
+> **Status note (keep honest in the submission):** the dispatcher is live at
+> <https://afterhours-kjkx.onrender.com/> (console) and
+> <https://afterhours-kjkx.onrender.com/demo> (browser voice call), running on
+> Render's free tier with Gemini `gemini-2.5-flash` via its OpenAI-compatible
+> endpoint. The Twilio phone number is not wired yet — Twilio's free trial
+> requires a promo code for Conversation Relay — so the phone path is deployed
+> and signature-validated but not yet dialable. Everything shown in the video
+> is real; say so plainly. Render free instances sleep after 15 minutes idle;
+> wake the service before recording or judging.
 
 ---
 
@@ -35,10 +38,10 @@ trades and books the job on the call.
 
 **Links**
 
-- Live app / console: `https://<>/`
-- Browser voice demo: `https://<>/demo`
+- Live app / console: https://afterhours-kjkx.onrender.com/
+- Browser voice demo: https://afterhours-kjkx.onrender.com/demo
 - Repo (MIT): https://github.com/ShoElj/afterhours-dispatcher
-- Video: `<>`
+- Video: `<>` *(record before submitting)*
 
 ---
 
