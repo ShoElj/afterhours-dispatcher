@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AfterHours · browser call demo</title>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121822; --panel-2: #0f141c; --line: #1e2836;
+    --text: #e6edf6; --muted: #8b9bb0; --accent: #35d39a; --red: #ef5a5a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text);
+    background: radial-gradient(900px 500px at 50% -10%, #172334 0%, var(--bg) 60%);
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center; padding: 28px 16px 40px;
+  }
+  h1 { font-size: 18px; margin: 0 0 2px; font-weight: 700; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; text-align: center; }
+  .phone {
+    width: 100%; max-width: 520px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 20px; overflow: hidden; display: flex; flex-direction: column;
+  }
+  .status {
+    display: flex; align-items: center; gap: 9px; padding: 13px 18px;
+    border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--accent); box-shadow: 0 0 0 3px rgba(53,211,154,.16); }
+  .dot.speak { background: #5aa6ef; box-shadow: 0 0 0 3px rgba(90,166,239,.16); }
+  .dot.think { background: #f0b429; box-shadow: 0 0 0 3px rgba(240,180,41,.16); }
+  .feed { height: 420px; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .feed:empty::before {
+    content: "Press Start call and allow the microphone. Speak as the caller.";
+    color: var(--muted); font-size: 13px; margin: auto; text-align: center; max-width: 300px;
+  }
+  .turn { max-width: 86%; padding: 9px 13px; border-radius: 13px; font-size: 14px; }
+  .turn.caller { align-self: flex-end; background: #1c2a3e; border: 1px solid #2a3c57; }
+  .turn.agent { align-self: flex-start; background: rgba(53,211,154,.1); border: 1px solid rgba(53,211,154,.26); }
+  .sys { align-self: center; color: var(--muted); font-size: 12px; }
+  .controls { border-top: 1px solid var(--line); padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 8px; }
+  button {
+    font: inherit; font-weight: 600; border-radius: 11px; border: 1px solid var(--line);
+    background: #182130; color: var(--text); padding: 11px 16px; cursor: pointer;
+  }
+  button.primary { background: linear-gradient(160deg, var(--accent), #1b8f68); color: #04231a; border: 0; flex: 1; }
+  button.danger { color: var(--red); border-color: rgba(239,90,90,.4); background: rgba(239,90,90,.08); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input {
+    flex: 1; font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 11px; padding: 11px 13px; outline: none;
+  }
+  input:focus { border-color: #2f4360; }
+  .hint { color: var(--muted); font-size: 12px; text-align: center; }
+  @media (max-width: 560px) { .feed { height: 46vh; } }
+</style>
+</head>
+<body>
+<h1>AfterHours</h1>
+<div class="sub">Browser call demo · speaks over WebSocket to the same relay phone calls use</div>
+
+<div class="phone">
+  <div class="status"><span class="dot" id="dot"></span><span id="status">idle</span></div>
+  <div class="feed" id="feed"></div>
+  <div class="controls">
+    <div class="row">
+      <button class="primary" id="start">Start call</button>
+      <button class="danger" id="hangup" disabled>Hang up</button>
+    </div>
+    <div class="row">
+      <input id="typed" placeholder="No mic? Type what the caller says…" autocomplete="off" />
+      <button id="send" disabled>Send</button>
+    </div>
+    <div class="hint" id="hint">Uses your browser's speech recognition and speech synthesis. Chrome or Edge work best.</div>
+  </div>
+</div>
+
+<script>
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const feed = document.getElementById('feed');
+  const statusEl = document.getElementById('status');
+  const dot = document.getElementById('dot');
+  const startBtn = document.getElementById('start');
+  const hangupBtn = document.getElementById('hangup');
+  const sendBtn = document.getElementById('send');
+  const typed = document.getElementById('typed');
+  const hint = document.getElementById('hint');
+
+  let ws = null;
+  let recognition = null;
+  let active = false;
+  let speaking = false;
+  let listening = false;
+  let pending = '';       // tokens accumulated for the current agent turn
+  let voice = null;
+
+  function pickVoice() {
+    const voices = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'));
+    const preferred = ['Google US English', 'Samantha', 'Aria', 'Jenny', 'Natural', 'Zira'];
+    voice = preferred.map((p) => voices.find((v) => v.name.includes(p))).find(Boolean) || voices[0] || null;
+  }
+  speechSynthesis.onvoiceschanged = pickVoice;
+  pickVoice();
+
+  function setStatus(text, mode) {
+    statusEl.textContent = text;
+    dot.className = 'dot' + (mode ? ' ' + mode : '');
+  }
+
+  function bubble(role, text) {
+    const el = document.createElement('div');
+    el.className = 'turn ' + role;
+    el.textContent = text;
+    feed.appendChild(el);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function system(text) {
+    const el = document.createElement('div');
+    el.className = 'sys';
+    el.textContent = text;
+    feed.appendChild(el);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function speak(text) {
+    if (!text.trim()) { startListening(); return; }
+    speaking = true;
+    setStatus('agent speaking', 'speak');
+    const utterance = new SpeechSynthesisUtterance(text);
+    if (voice) utterance.voice = voice;
+    utterance.rate = 1.02;
+    utterance.onend = () => {
+      speaking = false;
+      if (active) startListening();
+    };
+    utterance.onerror = () => { speaking = false; if (active) startListening(); };
+    speechSynthesis.cancel();
+    speechSynthesis.speak(utterance);
+  }
+
+  function startListening() {
+    if (!active || speaking || !recognition || listening) return;
+    try {
+      recognition.start();
+      listening = true;
+      setStatus('listening…', 'live');
+    } catch { /* already started */ }
+  }
+
+  function stopListening() {
+    if (!recognition) return;
+    try { recognition.stop(); } catch {}
+    listening = false;
+  }
+
+  function sendCallerText(text) {
+    if (!active || !ws || ws.readyState !== WebSocket.OPEN || !text.trim()) return;
+    bubble('caller', text);
+    pending = '';
+    setStatus('thinking…', 'think');
+    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: text, last: true }));
+  }
+
+  function setupRecognition() {
+    if (!SpeechRecognition) {
+      hint.textContent = 'This browser has no speech recognition — type the caller lines below instead.';
+      return;
+    }
+    recognition = new SpeechRecognition();
+    recognition.lang = 'en-US';
+    recognition.interimResults = false;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onresult = (event) => {
+      const text = event.results[0][0].transcript;
+      sendCallerText(text);
+    };
+    recognition.onend = () => {
+      listening = false;
+      // Silence with no result: keep the line open, try again unless the agent is talking.
+      if (active && !speaking && statusEl.textContent !== 'thinking…') {
+        setTimeout(startListening, 350);
+      }
+    };
+    recognition.onerror = (event) => {
+      listening = false;
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        hint.textContent = 'Microphone blocked. Allow mic access and reload, or type below.';
+      }
+    };
+  }
+
+  function connect() {
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${scheme}://${location.host}/ws`);
+    const from = '+1555' + String(Math.floor(100000 + Math.random() * 899999));
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        type: 'setup', callSid: 'CAweb' + Date.now(), from, to: '+15550100001',
+        direction: 'inbound', callType: 'WEB', connectionType: 'initial',
+        customParameters: { browserDemo: 'true' },
+      }));
+      system('call connected · ' + from);
+    };
+
+    ws.onmessage = (event) => {
+      let m;
+      try { m = JSON.parse(event.data); } catch { return; }
+
+      if (m.type === 'text') {
+        if (m.token) pending += m.token;
+        if (m.last) {
+          const text = pending.trim();
+          pending = '';
+          if (text) { bubble('agent', text); speak(text); }
+          else if (active && !speaking) startListening();
+        }
+      }
+      if (m.type === 'end') {
+        active = false;
+        let info = {};
+        try { info = JSON.parse(m.handoffData || '{}'); } catch {}
+        system('call ended · ' + (info.reason || 'done') + (info.jobId ? ' · job ' + info.jobId : ''));
+        endCall();
+      }
+      if (m.type === 'error') system('error: ' + m.description);
+    };
+
+    ws.onclose = () => {
+      if (active) { system('connection closed'); endCall(); }
+    };
+  }
+
+  function endCall() {
+    active = false;
+    stopListening();
+    speechSynthesis.cancel();
+    startBtn.disabled = false;
+    hangupBtn.disabled = true;
+    sendBtn.disabled = true;
+    setStatus('ended');
+  }
+
+  startBtn.onclick = () => {
+    active = true;
+    pending = '';
+    feed.innerHTML = '';
+    startBtn.disabled = true;
+    hangupBtn.disabled = false;
+    sendBtn.disabled = false;
+    setStatus('connecting…');
+    setupRecognition();
+    connect();
+  };
+
+  hangupBtn.onclick = () => {
+    if (ws) ws.close();
+    endCall();
+  };
+
+  function submitTyped() {
+    const text = typed.value.trim();
+    if (!text) return;
+    typed.value = '';
+    sendCallerText(text);
+  }
+  sendBtn.onclick = submitTyped;
+  typed.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitTyped(); });
+</script>
+</body>
+</html>

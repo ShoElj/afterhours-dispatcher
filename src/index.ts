@@ -6,13 +6,15 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-import { config, twilioConfigured, wsUrl } from './config.js';
+import { config, llmLabel, twilioConfigured, wsUrl } from './config.js';
 import * as store from './db.js';
 import { subscribe } from './events.js';
-import { activeModel, handleRelayClose, handleRelayMessage, sessionCount } from './relay.js';
+import { buildGreeting } from './prompt.js';
+import { activeModel, activeProvider, handleRelayClose, handleRelayMessage, sessionCount } from './relay.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dashboardPath = join(here, '..', 'public', 'dashboard.html');
+const demoPath = join(here, '..', 'public', 'demo.html');
 
 const app = Fastify({ logger: false, trustProxy: true });
 await app.register(formbody);
@@ -30,16 +32,10 @@ function xmlEscape(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function greeting(): string {
-  const hour = new Date().getHours();
-  const when = hour < 12 ? 'this morning' : hour < 18 ? 'this afternoon' : 'tonight';
-  return `Thanks for calling ${config.business.name}. This is ${config.business.agentName}, the after-hours dispatcher. What's going on ${when}?`;
-}
-
 function conversationRelayTwiml(): string {
   const attrs: Record<string, string> = {
     url: wsUrl,
-    welcomeGreeting: greeting(),
+    welcomeGreeting: buildGreeting(),
     welcomeGreetingInterruptible: 'speech',
     language: 'en-US',
     transcriptionProvider: 'Deepgram',
@@ -174,6 +170,7 @@ app.register(async (instance) => {
 app.get('/health', async () => ({
   ok: true,
   model: activeModel(),
+  provider: activeProvider(),
   mock: config.mockLlm,
   sessions: sessionCount(),
   twilio: twilioConfigured,
@@ -274,6 +271,17 @@ app.get('/', async (_request, reply) => {
   }
 });
 
+/** Browser voice demo: Web Speech API on the client, same relay protocol
+ *  on the server. Lets anyone talk to the dispatcher with no telephony. */
+app.get('/demo', async (_request, reply) => {
+  try {
+    const html = readFileSync(demoPath, 'utf8');
+    return reply.type('text/html').send(html);
+  } catch {
+    return reply.type('text/html').send('<h1>Demo asset missing</h1>');
+  }
+});
+
 /* ------------------------------------------------------------------ *
  * Boot
  * ------------------------------------------------------------------ */
@@ -285,7 +293,7 @@ console.log(`
   ---------------------
   listening      http://localhost:${config.port}
   relay ws       ${wsUrl}
-  brain          ${config.mockLlm ? 'MOCK (scripted, no API calls)' : `${activeModel()} via OpenAI`}
+  brain          ${llmLabel()}
   twilio         ${twilioConfigured ? `number ${config.twilio.fromNumber}` : 'not configured (SMS simulated)'}
   signature      ${config.validateSignature ? 'on' : 'OFF'}
 `);
@@ -294,5 +302,5 @@ if (!config.publicUrl) {
   console.warn('  ! PUBLIC_URL is empty. Twilio needs a public wss:// address. Set it before dialling.\n');
 }
 if (config.mockLlm && !process.env.MOCK_LLM) {
-  console.warn('  ! No OPENAI_API_KEY — running the scripted mock brain.\n');
+  console.warn('  ! No LLM key found (OPENAI_API_KEY or GEMINI_API_KEY) — running the scripted mock brain.\n');
 }

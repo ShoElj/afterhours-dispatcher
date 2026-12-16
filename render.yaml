@@ -1,0 +1,36 @@
+# Render blueprint. Connect the repo at https://dashboard.render.com/blueprints
+# or create a Web Service manually and point it at this repo.
+services:
+  - type: web
+    name: afterhours
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      # Free instances have an ephemeral filesystem; SQLite lives in /tmp and
+      # reseeds itself on boot or after a spin-down. Fine for a demo; attach a
+      # paid disk and change this if jobs must survive restarts.
+      - key: DB_PATH
+        value: /tmp/afterhours.db
+      - key: VALIDATE_SIGNATURE
+        value: "1"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: PUBLIC_URL
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_PHONE_NUMBER
+        sync: false
+      - key: ONCALL_PHONE
+        sync: false

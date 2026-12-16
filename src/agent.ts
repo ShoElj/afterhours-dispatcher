@@ -20,35 +20,59 @@ export type TurnDeps = {
 };
 
 type Item = Record<string, unknown>;
+type ChatMessage = Record<string, unknown>;
 
 const MAX_TOOL_STEPS = 4;
 
+type ModelCall = { call_id: string; name: string; arguments: string };
+
+/**
+ * The relay keeps one provider-neutral transcript: assistant text plus
+ * `function_call` / `function_call_output` items. `openai` sends it to the
+ * Responses API as-is; `chat` converts it to Chat Completions messages.
+ */
 export class Agent {
   private client: OpenAI | null;
   private modelIndex = 0;
   private readonly models: string[];
+  private readonly provider: 'openai' | 'chat' | 'mock';
 
   constructor(
     private readonly opts: {
+      provider: 'openai' | 'gemini' | 'compatible' | 'mock';
       apiKey: string;
+      baseURL: string | null;
       model: string;
       fallbackModels: string[];
       mock: boolean;
     },
   ) {
-    this.models = [opts.model, ...opts.fallbackModels];
-    this.client = opts.mock ? null : new OpenAI({ apiKey: opts.apiKey });
+    this.models = [opts.model, ...opts.fallbackModels].filter(Boolean);
+
+    if (opts.mock || opts.provider === 'mock') {
+      this.provider = 'mock';
+      this.client = null;
+    } else if (opts.provider === 'openai') {
+      this.provider = 'openai';
+      this.client = new OpenAI({ apiKey: opts.apiKey });
+    } else {
+      this.provider = 'chat';
+      this.client = new OpenAI({
+        apiKey: opts.apiKey,
+        ...(opts.baseURL ? { baseURL: opts.baseURL } : {}),
+      });
+    }
   }
 
   get activeModel(): string {
-    return this.models[this.modelIndex] ?? 'mock';
+    return this.provider === 'mock' ? 'mock' : (this.models[this.modelIndex] ?? 'unknown');
   }
 
   async runTurn(conversation: Item[], instructions: string, deps: TurnDeps): Promise<void> {
-    if (!this.client) return this.runMockTurn(conversation, deps);
-
     try {
-      await this.runModelTurn(conversation, instructions, deps);
+      if (this.provider === 'mock') return await this.runMockTurn(conversation, deps);
+      if (this.provider === 'openai') return await this.runOpenAiTurn(conversation, instructions, deps);
+      return await this.runChatTurn(conversation, instructions, deps);
     } catch (error) {
       if (error instanceof TurnEnded) return;
       throw error;
@@ -56,10 +80,10 @@ export class Agent {
   }
 
   /* ---------------------------------------------------------------- *
-   * Real model: streaming Responses API with tool loop.
+   * OpenAI Responses API: streaming tokens + function_call items.
    * ---------------------------------------------------------------- */
 
-  private async runModelTurn(
+  private async runOpenAiTurn(
     conversation: Item[],
     instructions: string,
     deps: TurnDeps,
@@ -67,11 +91,11 @@ export class Agent {
     for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
       if (deps.signal.aborted) return;
 
-      const stream = await this.createStream(conversation, instructions, deps.signal);
+      const stream = await this.createResponsesStream(conversation, instructions, deps.signal);
       if (!stream) return;
 
       let spoken = '';
-      const calls: { call_id: string; name: string; arguments: string }[] = [];
+      const calls: ModelCall[] = [];
 
       for await (const event of stream as AsyncIterable<Record<string, any>>) {
         if (deps.signal.aborted) return;
@@ -94,42 +118,16 @@ export class Agent {
         }
       }
 
-      // Keep the transcript faithful: what the caller actually heard, then any
-      // tool calls, then their results.
       if (spoken.trim()) conversation.push({ role: 'assistant', content: spoken });
       if (calls.length === 0) return;
-
-      for (const call of calls) {
-        conversation.push({
-          type: 'function_call',
-          call_id: call.call_id,
-          name: call.name,
-          arguments: call.arguments,
-        });
-
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(call.arguments) as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-
-        const result = await deps.onTool({ name: call.name, args });
-        conversation.push({
-          type: 'function_call_output',
-          call_id: call.call_id,
-          output: JSON.stringify(result.output ?? {}),
-        });
-
-        if (result.stop) throw new TurnEnded();
-      }
+      if (await this.runCalls(calls, conversation, deps)) throw new TurnEnded();
     }
 
     console.warn('[agent] hit max tool steps, ending turn');
   }
 
   /** Rotates through configured models once if the default is unavailable. */
-  private async createStream(
+  private async createResponsesStream(
     conversation: Item[],
     instructions: string,
     signal: AbortSignal,
@@ -150,14 +148,169 @@ export class Agent {
         this.modelIndex = attempt;
         return stream as unknown as AsyncIterable<unknown>;
       } catch (error) {
-        const status = (error as { status?: number }).status;
-        const message = error instanceof Error ? error.message : String(error);
-        const retryable = status === 404 || /model/i.test(message);
-        console.error(`[agent] ${model} failed (${status ?? 'no status'}): ${message}`);
-        if (!retryable || attempt === this.models.length - 1) throw error;
+        if (!this.shouldRotate(error, attempt)) throw error;
       }
     }
     return null;
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Chat Completions: Gemini's OpenAI-compatible endpoint and any
+   * other OpenAI-compatible provider. Same tool loop, different wire.
+   * ---------------------------------------------------------------- */
+
+  private async runChatTurn(
+    conversation: Item[],
+    instructions: string,
+    deps: TurnDeps,
+  ): Promise<void> {
+    for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
+      if (deps.signal.aborted) return;
+
+      const stream = await this.createChatStream(conversation, instructions, deps.signal);
+      if (!stream) return;
+
+      let spoken = '';
+      const partial = new Map<number, ModelCall>();
+
+      for await (const raw of stream as AsyncIterable<Record<string, any>>) {
+        if (deps.signal.aborted) return;
+
+        const delta = raw.choices?.[0]?.delta as
+          | {
+              content?: string | null;
+              tool_calls?: {
+                index?: number;
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              }[];
+            }
+          | undefined;
+        if (!delta) continue;
+
+        if (typeof delta.content === 'string' && delta.content.length > 0) {
+          spoken += delta.content;
+          deps.onToken(delta.content);
+        }
+
+        if (Array.isArray(delta.tool_calls)) {
+          for (const part of delta.tool_calls) {
+            const index = part.index ?? 0;
+            const entry = partial.get(index) ?? { call_id: '', name: '', arguments: '' };
+            if (part.id) entry.call_id = part.id;
+            if (part.function?.name) entry.name += part.function.name;
+            if (part.function?.arguments) entry.arguments += part.function.arguments;
+            partial.set(index, entry);
+          }
+        }
+
+        if (raw.error) {
+          throw new Error(String(raw.error.message ?? 'model error'));
+        }
+      }
+
+      if (spoken.trim()) conversation.push({ role: 'assistant', content: spoken });
+
+      const calls = [...partial.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([index, call]) => ({
+          ...call,
+          call_id: call.call_id || `call_${step}_${index}_${Date.now()}`,
+          arguments: call.arguments || '{}',
+        }));
+
+      if (calls.length === 0) return;
+      if (await this.runCalls(calls, conversation, deps)) throw new TurnEnded();
+    }
+
+    console.warn('[agent] hit max tool steps, ending turn');
+  }
+
+  private async createChatStream(
+    conversation: Item[],
+    instructions: string,
+    signal: AbortSignal,
+  ): Promise<AsyncIterable<unknown> | null> {
+    const messages: ChatMessage[] = [
+      { role: 'system', content: instructions },
+      ...toChatMessages(conversation),
+    ];
+    const tools = toolDefs.map((tool) => ({
+      type: 'function' as const,
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      },
+    }));
+
+    for (let attempt = this.modelIndex; attempt < this.models.length; attempt += 1) {
+      const model = this.models[attempt]!;
+      try {
+        const stream = await this.client!.chat.completions.create(
+          { model, messages: messages as never, tools: tools as never, stream: true },
+          { signal },
+        );
+        this.modelIndex = attempt;
+        return stream as unknown as AsyncIterable<unknown>;
+      } catch (error) {
+        if (!this.shouldRotate(error, attempt)) throw error;
+      }
+    }
+    return null;
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Shared tool execution
+   * ---------------------------------------------------------------- */
+
+  /** Returns true when a tool ended the call (human handoff). */
+  private async runCalls(calls: ModelCall[], conversation: Item[], deps: TurnDeps): Promise<boolean> {
+    for (const call of calls) {
+      conversation.push({
+        type: 'function_call',
+        call_id: call.call_id,
+        name: call.name,
+        arguments: call.arguments,
+      });
+
+      let args: Record<string, unknown> = {};
+      try {
+        args = JSON.parse(call.arguments) as Record<string, unknown>;
+      } catch {
+        args = {};
+      }
+
+      const result = await deps.onTool({ name: call.name, args });
+      conversation.push({
+        type: 'function_call_output',
+        call_id: call.call_id,
+        output: JSON.stringify(result.output ?? {}),
+      });
+
+      if (result.stop) return true;
+    }
+    return false;
+  }
+
+  /** Retry on the next configured model when the current one is missing,
+   *  rate-limited, or overloaded. */
+  private shouldRotate(error: unknown, attempt: number): boolean {
+    const status = (error as { status?: number }).status;
+    const message = error instanceof Error ? error.message : String(error);
+    const model = this.models[attempt];
+    const retryable =
+      status === 404 ||
+      status === 429 ||
+      status === 503 ||
+      /model|not found|quota|rate.?limit|unavailable|overloaded/i.test(message);
+
+    if (!retryable || attempt >= this.models.length - 1) {
+      console.error(`[agent] ${model} failed (${status ?? 'no status'}): ${message}`);
+      return false;
+    }
+    console.warn(`[agent] ${model} unavailable (${status ?? 'err'}), trying ${this.models[attempt + 1]}`);
+    return true;
   }
 
   /* ---------------------------------------------------------------- *
@@ -166,17 +319,16 @@ export class Agent {
    * ---------------------------------------------------------------- */
 
   private async runMockTurn(conversation: Item[], deps: TurnDeps): Promise<void> {
-    const lastOutput = (prefix: string) =>
+    const lastOutput = (name: string) =>
       [...conversation]
         .reverse()
-        .find((item) => item.type === 'function_call' && item.name === prefix);
+        .find((item) => item.type === 'function_call' && item.name === name);
 
     const outputFor = (name: string): Record<string, any> | null => {
       const call = lastOutput(name);
       if (!call) return null;
-      const callId = call.call_id;
       const result = conversation.find(
-        (item) => item.type === 'function_call_output' && item.call_id === callId,
+        (item) => item.type === 'function_call_output' && item.call_id === call.call_id,
       );
       if (!result) return null;
       try {
@@ -236,4 +388,55 @@ export class Agent {
     await say('That is everything on my side. Thanks for calling.');
     await deps.onTool({ name: 'send_confirmation_text', args: { job_id: '' } });
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Transcript conversion: relay items → Chat Completions messages
+ * ------------------------------------------------------------------ */
+
+export function toChatMessages(conversation: Item[]): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+  let pendingCalls: Record<string, unknown>[] = [];
+
+  const flushCalls = () => {
+    if (pendingCalls.length === 0) return;
+    const last = messages[messages.length - 1];
+    // Assistant spoke, then called tools: one assistant message carries both.
+    if (last && last.role === 'assistant') {
+      last.tool_calls = pendingCalls;
+      if (last.content === undefined) last.content = null;
+    } else {
+      messages.push({ role: 'assistant', content: null, tool_calls: pendingCalls });
+    }
+    pendingCalls = [];
+  };
+
+  for (const item of conversation) {
+    if (item.type === 'function_call') {
+      pendingCalls.push({
+        id: String(item.call_id),
+        type: 'function',
+        function: { name: String(item.name), arguments: String(item.arguments ?? '{}') },
+      });
+      continue;
+    }
+    if (item.type === 'function_call_output') {
+      flushCalls();
+      messages.push({
+        role: 'tool',
+        tool_call_id: String(item.call_id),
+        content: String(item.output ?? ''),
+      });
+      continue;
+    }
+    if (typeof item.role === 'string' && typeof item.content === 'string') {
+      flushCalls();
+      messages.push({
+        role: item.role === 'developer' ? 'system' : item.role,
+        content: item.content,
+      });
+    }
+  }
+  flushCalls();
+  return messages;
 }

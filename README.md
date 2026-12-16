@@ -2,11 +2,12 @@
 
 **A voice AI dispatcher that answers the phone when the office is closed — and actually books the job before hanging up.**
 
-Built for the [Twilio Voice AI Hackathon](https://twilio.devpost.com/) — Track 1: The Voice AI Agent.
+Built for the Zyrelyx Global AI Hackathon and the [Twilio Voice AI Hackathon](https://twilio.devpost.com/) — Track 1: The Voice AI Agent.
 
+> **Talk to it in a browser:** `https://______.onrender.com/demo` (Web Speech API, no phone number needed)
 > **Call it:** `+1 (___) ___-____` *(placeholder — add your Twilio number before submission)*
 > **Watch:** `https://youtu.be/________` *(demo video, under 3 minutes)*
-> **Console:** `https://______.up.railway.app` (live call feed + dispatch board)
+> **Console:** `https://______.onrender.com` (live call feed + dispatch board)
 
 ---
 
@@ -43,10 +44,10 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
 ┌────────────────────────────────────────────────────────┐
 │  AfterHours server (Node 24+, Fastify)                 │
 │                                                        │
-│   /ws  ── relay.ts ──► agent.ts ──► OpenAI Responses    │
-│          session state     │        (streamed tokens)  │
-│          interrupts        │                            │
-│          silence watch     ▼                            │
+│   /ws  ── relay.ts ──► agent.ts ──► OpenAI Responses /  │
+│          session state     │        Gemini or any       │
+│          interrupts        │        OpenAI-compatible   │
+│          silence watch     ▼        Chat Completions    │
 │                        tools.ts                         │
 │                     ┌──────┴───────┐                   │
 │                     │ SQLite board │  jobs, slots,      │
@@ -57,6 +58,7 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
 │                                                        │
 │   /connect-action ◄── handoffData ── human transfer     │
 │   /            → ops console (live transcript, board)   │
+│   /demo        → browser call page (Web Speech + WS)    │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -80,17 +82,17 @@ cp .env.example .env      # fill in what you have
 npm run dev
 ```
 
-With no `OPENAI_API_KEY`, the server runs a **scripted mock brain** — same WebSocket protocol, same tools, zero cost — so you can test the plumbing before spending a token:
+With no LLM key, the server runs a **scripted mock brain** — same WebSocket protocol, same tools, zero cost — so you can test the plumbing before spending a token. With a key, it uses it automatically: `GEMINI_API_KEY` (free tier, OpenAI-compatible Chat Completions endpoint), `OPENAI_API_KEY` (Responses API), or `LLM_PROVIDER=compatible` with `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` for Groq, OpenRouter, etc.
 
 ```bash
 npm run simulate                 # scripted 4-turn emergency call
 npm run simulate "my breaker keeps tripping"
-npm run selftest                 # dispatch-board logic, 19 checks, no network
+npm run selftest                 # dispatch-board + transcript checks, no network
 ```
 
 Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working.
 
-Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value.
+Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses the browser's speech recognition and speech synthesis and speaks the same WebSocket protocol as Twilio.
 
 ## Wiring it to a phone number
 
@@ -105,31 +107,29 @@ Open <http://localhost:8080> for the console: live transcript, tool calls, job b
 | Variable | Purpose |
 | --- | --- |
 | `PUBLIC_URL` | Public origin, no trailing slash. Drives both the TwiML action URL and the `wss://` relay URL. |
-| `OPENAI_API_KEY` | Model key. Absent → mock brain. |
-| `OPENAI_MODEL` | Defaults to `gpt-5.4-mini`, with automatic fallback to `gpt-4o-mini`, `gpt-4.1-mini` if unavailable. |
+| `GEMINI_API_KEY` | Free-tier Gemini key from [AI Studio](https://aistudio.google.com/apikey). Used via Gemini's OpenAI-compatible Chat Completions endpoint. Absent (and no OpenAI key) → mock brain. |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | Defaults to `gemini-2.5-flash`, falling back to `gemini-2.0-flash`, `gemini-2.5-flash-lite` on 404/429/503. |
+| `OPENAI_API_KEY` | OpenAI Responses API key (alternative to Gemini). |
+| `OPENAI_MODEL` / `OPENAI_FALLBACK_MODELS` | Defaults to `gpt-5.4-mini`, with automatic fallback to `gpt-4o-mini`, `gpt-4.1-mini` if unavailable. |
+| `LLM_PROVIDER` | `openai` \| `gemini` \| `compatible` \| `mock`. Unset → first available key wins (OpenAI, then Gemini, then mock). |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | Any other OpenAI-compatible Chat Completions provider when `LLM_PROVIDER=compatible`. |
+| `MOCK_LLM` | Force the scripted brain even when a key is present. |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` | Needed for SMS and outbound demo calls. |
 | `ONCALL_PHONE` | Where a transfer lands. |
 | `VALIDATE_SIGNATURE` | Verifies `X-Twilio-Signature` on `/twiml`. Keep on. |
 | `DB_PATH` | Point at a mounted volume in production so jobs survive redeploys. |
 | `DEMO_ALLOWED_NUMBERS` | Comma-separated allowlist for `/api/call-me`. Empty means outbound demo calls are refused. |
 
-## Deploying (Railway)
+## Deploying (Render, free)
 
-```bash
-railway init
-railway add --service afterhours     # or create the service in the dashboard
-railway volume add --mount-path /data
-railway variables --set DB_PATH=/data/afterhours.db \
-                  --set PUBLIC_URL=https://<domain> \
-                  --set OPENAI_API_KEY=... \
-                  --set TWILIO_ACCOUNT_SID=... \
-                  --set TWILIO_AUTH_TOKEN=... \
-                  --set TWILIO_PHONE_NUMBER=... \
-                  --set ONCALL_PHONE=...
-railway up
-```
+The repo includes `render.yaml`, a Render Blueprint. In the Render dashboard choose **New → Blueprint**, connect `ShoElj/afterhours-dispatcher`, and set the secret env vars (`GEMINI_API_KEY`, and later `PUBLIC_URL`, `TWILIO_*`, `ONCALL_PHONE`). Or create a **Web Service** manually:
 
-`railway.json` builds with `npm ci && npm run build` and health-checks `/health`.
+- Build command: `npm ci --include=dev && npm run build`
+- Start command: `npm start`
+- Health check path: `/health`
+- `DB_PATH=/tmp/afterhours.db`
+
+Render's free plan supports WebSockets, sleeps after 15 minutes idle (first request wakes it in about a minute), and has an ephemeral filesystem — so SQLite lives in `/tmp` and reseeds itself on boot or after a spin-down. That is fine for a demo; attach a paid disk and point `DB_PATH` at it if jobs must survive restarts. Railway works the same way (`railway.json` is included; mount a volume at `/data` and set `DB_PATH=/data/afterhours.db`).
 
 ## Abuse and cost control
 
@@ -145,7 +145,7 @@ An endpoint that places calls for anyone is a toll-fraud magnet, so:
 src/
   index.ts     fastify routes, TwiML, signature checks, dashboard API
   relay.ts     Conversation Relay session: turns, barge-in, silence, handoff
-  agent.ts     OpenAI Responses streaming + tool loop (+ mock brain)
+  agent.ts     OpenAI Responses + Chat Completions streaming, tool loop (+ mock brain)
   prompt.ts    dispatcher system prompt and per-call context
   tools.ts     tool schemas and execution
   db.ts        node:sqlite dispatch board: techs, slots, jobs, calls, turns
@@ -153,6 +153,7 @@ src/
   events.ts    in-process pub/sub feeding the console over SSE
 public/
   dashboard.html  ops console, no build step
+  demo.html       browser call demo using Web Speech API, no Twilio needed
 scripts/
   simulate.ts     speaks the relay protocol at a local server
   selftest.ts     dispatch-board checks
@@ -160,6 +161,7 @@ scripts/
 docs/
   demo-script.md  shot list for the under-3-minute video
   submission.md   Devpost copy, judge instructions, first-call checklist
+  zyrelyx-submission.md  Zyrelyx Global AI Hackathon architecture + setup summary
 ```
 
 ## Design notes

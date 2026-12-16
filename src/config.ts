@@ -14,7 +14,78 @@ function trimSlash(value: string): string {
   return value.replace(/\/+$/, '');
 }
 
+function list(value: string | undefined, fallback: string): string[] {
+  return (value || fallback)
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+}
+
 const publicUrl = trimSlash(process.env.PUBLIC_URL ?? '');
+
+/* ------------------------------------------------------------------ *
+ * LLM provider selection
+ *
+ *   LLM_PROVIDER=openai      → OpenAI Responses API (default if OPENAI_API_KEY)
+ *   LLM_PROVIDER=gemini      → Gemini via its OpenAI-compatible endpoint
+ *   LLM_PROVIDER=compatible  → any OpenAI-compatible Chat Completions API
+ *   LLM_PROVIDER=mock        → scripted brain, no network
+ *
+ * Without an explicit LLM_PROVIDER: OpenAI key wins, then Gemini, else mock.
+ * ------------------------------------------------------------------ */
+
+const GEMINI_BASE_URL =
+  'https://generativelanguage.googleapis.com/v1beta/openai/';
+
+type Provider = 'openai' | 'gemini' | 'compatible' | 'mock';
+
+const openaiKey = process.env.OPENAI_API_KEY ?? '';
+const geminiKey = process.env.GEMINI_API_KEY ?? '';
+
+function resolveLlm(): {
+  provider: Provider;
+  apiKey: string;
+  baseURL: string | null;
+  model: string;
+  fallbackModels: string[];
+} {
+  const requested = (process.env.LLM_PROVIDER ?? '').toLowerCase().trim();
+  const provider = (
+    requested ||
+    (openaiKey ? 'openai' : geminiKey ? 'gemini' : 'mock')
+  ) as Provider;
+
+  switch (provider) {
+    case 'openai':
+      return {
+        provider,
+        apiKey: openaiKey,
+        baseURL: null,
+        model: process.env.OPENAI_MODEL || 'gpt-5.4-mini',
+        fallbackModels: list(process.env.OPENAI_FALLBACK_MODELS, 'gpt-4o-mini,gpt-4.1-mini'),
+      };
+    case 'gemini':
+      return {
+        provider,
+        apiKey: geminiKey,
+        baseURL: process.env.GEMINI_BASE_URL || GEMINI_BASE_URL,
+        model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-2.0-flash,gemini-2.5-flash-lite'),
+      };
+    case 'compatible':
+      return {
+        provider,
+        apiKey: process.env.LLM_API_KEY ?? '',
+        baseURL: process.env.LLM_BASE_URL || null,
+        model: process.env.LLM_MODEL || '',
+        fallbackModels: list(process.env.LLM_FALLBACK_MODELS, ''),
+      };
+    default:
+      return { provider: 'mock', apiKey: '', baseURL: null, model: 'mock', fallbackModels: [] };
+  }
+}
+
+const llm = resolveLlm();
 
 export const config = {
   port: num(process.env.PORT, 8080),
@@ -28,14 +99,10 @@ export const config = {
     onCallPhone: process.env.ONCALL_PHONE || '',
   },
 
-  openai: {
-    apiKey: process.env.OPENAI_API_KEY ?? '',
-    model: process.env.OPENAI_MODEL || 'gpt-5.4-mini',
-    fallbackModels: (process.env.OPENAI_FALLBACK_MODELS || 'gpt-4o-mini,gpt-4.1-mini')
-      .split(',')
-      .map((m) => m.trim())
-      .filter(Boolean),
-  },
+  llm,
+
+  /** The scripted brain: explicit MOCK_LLM=1, or simply no provider key. */
+  mockLlm: bool(process.env.MOCK_LLM, false) || llm.provider === 'mock',
 
   twilio: {
     accountSid: process.env.TWILIO_ACCOUNT_SID ?? '',
@@ -44,10 +111,6 @@ export const config = {
   },
 
   validateSignature: bool(process.env.VALIDATE_SIGNATURE, true),
-
-  /** The scripted brain. Auto-enabled when there is no API key so the
-   *  WebSocket plumbing can be exercised without spending anything. */
-  mockLlm: bool(process.env.MOCK_LLM, false) || !process.env.OPENAI_API_KEY,
 
   dbPath: process.env.DB_PATH || 'data/afterhours.db',
 
@@ -63,3 +126,9 @@ export const wsUrl = (() => {
 export const twilioConfigured = Boolean(
   config.twilio.accountSid && config.twilio.authToken && config.twilio.fromNumber,
 );
+
+export const llmLabel = (): string => {
+  if (config.mockLlm) return 'MOCK (scripted, no API calls)';
+  const base = config.llm.baseURL ? ` @ ${config.llm.baseURL}` : '';
+  return `${config.llm.model} via ${config.llm.provider}${base}`;
+};

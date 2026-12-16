@@ -1,6 +1,13 @@
 import { PRICING } from './db.js';
 import { config } from './config.js';
 
+/** Spoken first line. Time-aware so a 2am call does not get "good afternoon". */
+export function buildGreeting(now: Date = new Date()): string {
+  const hour = now.getHours();
+  const when = hour < 12 ? 'this morning' : hour < 18 ? 'this afternoon' : 'tonight';
+  return `Thanks for calling ${config.business.name}. This is ${config.business.agentName}, the after-hours dispatcher. What's going on ${when}?`;
+}
+
 /** Rebuilt per call so "today" and the caller's number are always current. */
 export function buildSystemPrompt(now: Date): string {
   const time = now.toLocaleString('en-US', {

@@ -100,8 +100,38 @@ async function main(): Promise<void> {
   check('server sends only protocol message types', unknown.length === 0, JSON.stringify(unknown.slice(0, 2)));
 
   ws.close();
+  await browserDemoCheck();
+
   console.log(failures === 0 ? '\nall integration checks passed\n' : `\n${failures} check(s) failed\n`);
   process.exit(failures === 0 ? 0 : 1);
+}
+
+/** The /demo page has no TwiML welcomeGreeting, so the server must open the
+ *  call itself when the setup message carries customParameters.browserDemo. */
+async function browserDemoCheck(): Promise<void> {
+  console.log('\nbrowser demo greeting');
+  const demo = new WebSocket(`ws://localhost:${port}/ws`);
+  const messages: Message[] = [];
+  await new Promise<void>((resolve, reject) => {
+    demo.once('open', () => resolve());
+    demo.once('error', reject);
+  });
+  demo.on('message', (data) => messages.push(JSON.parse(data.toString()) as Message));
+  demo.send(
+    JSON.stringify({
+      type: 'setup',
+      callSid: `CAweb${Date.now()}`,
+      from: '+15550123456',
+      to: '+15550100001',
+      direction: 'inbound',
+      connectionType: 'initial',
+      customParameters: { browserDemo: 'true' },
+    }),
+  );
+  const greeted = await waitFor(() => messages.some((m) => m.type === 'text' && m.last === true), 4000);
+  const greeting = messages.map((m) => m.token ?? '').join('');
+  check('browser demo receives a welcome greeting', greeted && /Thanks for calling/.test(greeting), greeting);
+  demo.close();
 }
 
 main().catch((error) => {

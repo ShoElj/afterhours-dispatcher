@@ -13,6 +13,7 @@ import {
   stats,
   PRICING,
 } from '../src/db.js';
+import { toChatMessages } from '../src/agent.js';
 
 let failures = 0;
 
@@ -94,6 +95,21 @@ const byPhone = jobsByPhone('+15550199999');
 check('caller history finds the job', byPhone.some((j) => j.id === job.id));
 const s = stats();
 check('stats count the new jobs', s.jobsTotal >= 2, JSON.stringify(s));
+
+console.log('\ntranscript conversion for chat providers');
+const chat = toChatMessages([
+  { role: 'developer', content: 'caller is on +15550000000' },
+  { role: 'user', content: 'my sink is leaking' },
+  { role: 'assistant', content: 'Let me check the board.' },
+  { type: 'function_call', call_id: 'c1', name: 'find_appointments', arguments: '{"trade":"plumbing"}' },
+  { type: 'function_call_output', call_id: 'c1', output: '{"choices":[]}' },
+  { role: 'assistant', content: 'Booked.' },
+]) as any[];
+check('developer context becomes a system message', chat[0]?.role === 'system');
+check('assistant text and tool call share one message', chat[2]?.role === 'assistant' && chat[2]?.content === 'Let me check the board.' && chat[2]?.tool_calls?.[0]?.function?.name === 'find_appointments');
+check('tool result becomes a tool message', chat[3]?.role === 'tool' && chat[3]?.tool_call_id === 'c1');
+check('no duplicate assistant message after a tool call', chat.length === 5, JSON.stringify(chat.length));
+check('final assistant text survives', chat[4]?.content === 'Booked.');
 
 console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`);
 process.exit(failures === 0 ? 0 : 1);

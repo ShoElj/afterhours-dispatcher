@@ -1,19 +1,22 @@
 import type { WebSocket } from 'ws';
 import { Agent, TurnEnded, type ToolInvocation } from './agent.js';
-import { buildCallContext, buildSystemPrompt } from './prompt.js';
+import { buildCallContext, buildGreeting, buildSystemPrompt } from './prompt.js';
 import { runTool, summariseToolCall, type ToolContext } from './tools.js';
 import * as store from './db.js';
 import { config } from './config.js';
 import { publish } from './events.js';
 
 const agent = new Agent({
-  apiKey: config.openai.apiKey,
-  model: config.openai.model,
-  fallbackModels: config.openai.fallbackModels,
+  provider: config.llm.provider,
+  apiKey: config.llm.apiKey,
+  baseURL: config.llm.baseURL,
+  model: config.llm.model,
+  fallbackModels: config.llm.fallbackModels,
   mock: config.mockLlm,
 });
 
 export const activeModel = () => agent.activeModel;
+export const activeProvider = () => (config.mockLlm ? 'mock' : config.llm.provider);
 
 type RelayMessage = {
   type: string;
@@ -27,6 +30,7 @@ type RelayMessage = {
   connectionType?: 'initial' | 'reconnect';
   reconnectAttempt?: number;
   description?: string;
+  customParameters?: Record<string, string>;
 };
 
 type Session = {
@@ -309,6 +313,19 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
       const session = startSession(ws, message, message.connectionType === 'reconnect');
       if (message.connectionType === 'reconnect') {
         sendText(ws, 'Sorry about that, I am still here.', true);
+      } else if (message.customParameters?.browserDemo === 'true') {
+        // Twilio normally speaks welcomeGreeting from TwiML; the browser demo
+        // has no TwiML, so the server opens the call instead.
+        const line = buildGreeting();
+        sendText(ws, line, true);
+        store.addTurn(session.callSid, 'agent', line);
+        publish({
+          kind: 'turn',
+          callSid: session.callSid,
+          role: 'agent',
+          text: line,
+          at: new Date().toISOString(),
+        });
       }
       break;
     }
