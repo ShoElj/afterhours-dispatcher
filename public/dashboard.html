@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AfterHours · live dispatch</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121822;
+    --panel-2: #0f141c;
+    --line: #1e2836;
+    --text: #e6edf6;
+    --muted: #8b9bb0;
+    --accent: #35d39a;
+    --amber: #f0b429;
+    --red: #ef5a5a;
+    --blue: #5aa6ef;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 20% -10%, #16202e 0%, var(--bg) 55%);
+    color: var(--text);
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px;
+    padding: 20px 28px; border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; background: rgba(11,15,20,.86); backdrop-filter: blur(10px); z-index: 5;
+  }
+  .mark {
+    width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center;
+    background: linear-gradient(160deg, var(--accent), #1b8f68); color: #04231a; font-weight: 800;
+  }
+  h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 12.5px; }
+  .spacer { flex: 1; }
+  .pill {
+    border: 1px solid var(--line); border-radius: 999px; padding: 5px 12px;
+    font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 7px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px rgba(53,211,154,.16); }
+  .dot.idle { background: var(--muted); box-shadow: none; }
+
+  main { padding: 24px 28px 40px; max-width: 1240px; margin: 0 auto; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 20px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px;
+  }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .7px; }
+  .card .value { font-size: 26px; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .card .value.accent { color: var(--accent); }
+
+  .grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+  .panel h2 {
+    margin: 0; padding: 14px 18px; font-size: 13px; text-transform: uppercase; letter-spacing: .8px;
+    color: var(--muted); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px;
+  }
+  .feed { padding: 14px 16px; height: 430px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+  .feed:empty::before {
+    content: "Waiting for a call. Dial the number and this fills in live.";
+    color: var(--muted); font-size: 13.5px;
+  }
+  .turn { max-width: 92%; padding: 9px 12px; border-radius: 12px; font-size: 14px; }
+  .turn.caller { align-self: flex-start; background: #1b2534; border: 1px solid #24334a; }
+  .turn.agent { align-self: flex-end; background: rgba(53,211,154,.1); border: 1px solid rgba(53,211,154,.28); }
+  .tool {
+    align-self: center; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--blue); background: rgba(90,166,239,.08); border: 1px dashed rgba(90,166,239,.3);
+    padding: 5px 10px; border-radius: 8px;
+  }
+  .tool.booked { color: var(--accent); background: rgba(53,211,154,.1); border-color: rgba(53,211,154,.4); }
+  .tool.handoff { color: var(--amber); background: rgba(240,180,41,.1); border-color: rgba(240,180,41,.35); }
+  .sys { align-self: center; color: var(--muted); font-size: 12px; }
+
+  .jobs { padding: 8px 10px 14px; height: 430px; overflow-y: auto; }
+  .job { padding: 11px 10px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; }
+  .job:last-child { border-bottom: 0; }
+  .job .who { font-weight: 600; font-size: 14px; }
+  .job .meta { color: var(--muted); font-size: 12.5px; }
+  .job .amt { color: var(--accent); font-weight: 700; font-size: 13px; text-align: right; }
+  .tag {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; padding: 2px 7px;
+    border-radius: 999px; border: 1px solid var(--line); color: var(--muted);
+  }
+  .tag.emergency { color: var(--red); border-color: rgba(239,90,90,.4); background: rgba(239,90,90,.08); }
+  .tag.urgent { color: var(--amber); border-color: rgba(240,180,41,.4); background: rgba(240,180,41,.08); }
+  .empty { color: var(--muted); font-size: 13px; padding: 14px; }
+  @media (max-width: 880px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    main { padding: 18px 14px 30px; }
+    header { padding: 16px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="mark">A</div>
+  <div>
+    <h1>AfterHours <span class="sub">dispatcher console</span></h1>
+    <div class="sub" id="sub">connecting…</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="pill"><span class="dot idle" id="dot"></span><span id="state">idle</span></div>
+</header>
+
+<main>
+  <section class="stats">
+    <div class="card"><div class="label">Calls today</div><div class="value" id="s-calls">0</div></div>
+    <div class="card"><div class="label">Jobs booked</div><div class="value" id="s-jobs">0</div></div>
+    <div class="card"><div class="label">Value booked</div><div class="value accent" id="s-value">$0</div></div>
+    <div class="card"><div class="label">Calls all time</div><div class="value" id="s-total">0</div></div>
+  </section>
+
+  <section class="grid">
+    <div class="panel">
+      <h2>Live call</h2>
+      <div class="feed" id="feed"></div>
+    </div>
+    <div class="panel">
+      <h2>Dispatch board</h2>
+      <div class="jobs" id="jobs"><div class="empty">No jobs yet.</div></div>
+    </div>
+  </section>
+</main>
+
+<script>
+  const feed = document.getElementById('feed');
+  const jobsEl = document.getElementById('jobs');
+  const state = document.getElementById('state');
+  const dot = document.getElementById('dot');
+  const money = (n) => '$' + Number(n || 0).toLocaleString();
+
+  function addTurn(role, text) {
+    const el = document.createElement('div');
+    el.className = 'turn ' + role;
+    el.textContent = text;
+    feed.appendChild(el);
+    feed.scrollTop = feed.scrollHeight;
+    while (feed.children.length > 120) feed.removeChild(feed.firstChild);
+  }
+
+  function addTool(detail, variant) {
+    const el = document.createElement('div');
+    el.className = 'tool ' + (variant || '');
+    el.textContent = detail;
+    feed.appendChild(el);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function addSys(text) {
+    const el = document.createElement('div');
+    el.className = 'sys';
+    el.textContent = text;
+    feed.appendChild(el);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  async function refreshStats() {
+    try {
+      const s = await (await fetch('/api/stats')).json();
+      document.getElementById('s-calls').textContent = s.callsToday;
+      document.getElementById('s-jobs').textContent = s.jobsToday;
+      document.getElementById('s-value').textContent = money(s.bookedTodayUsd);
+      document.getElementById('s-total').textContent = s.callsTotal;
+    } catch {}
+  }
+
+  async function refreshJobs() {
+    try {
+      const jobs = await (await fetch('/api/jobs')).json();
+      if (!jobs.length) {
+        jobsEl.innerHTML = '<div class="empty">No jobs yet.</div>';
+        return;
+      }
+      jobsEl.innerHTML = jobs
+        .map((j) => `
+          <div class="job">
+            <div>
+              <div class="who">${j.caller_name} <span class="tag ${j.urgency}">${j.urgency}</span></div>
+              <div class="meta">${j.id} · ${j.trade} · ${j.tech_name || 'unassigned'}</div>
+              <div class="meta">${j.when_human}</div>
+            </div>
+            <div class="amt">${money(j.value_usd)}</div>
+          </div>`)
+        .join('');
+    } catch {}
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await (await fetch('/health')).json();
+      document.getElementById('sub').textContent =
+        (h.model || 'model') + (h.mock ? ' (mock)' : '') + ' · ' + (h.twilio ? 'twilio ready' : 'twilio not set');
+    } catch {}
+  }
+
+  function connect() {
+    const es = new EventSource('/api/events');
+    es.onmessage = (event) => {
+      let e;
+      try { e = JSON.parse(event.data); } catch { return; }
+      switch (e.kind) {
+        case 'hello':
+          addSys('listening for calls · model ' + e.model);
+          break;
+        case 'call.started':
+          feed.innerHTML = '';
+          state.textContent = 'on call';
+          dot.classList.remove('idle');
+          addSys('call from ' + (e.from || 'unknown') + ' · ' + (e.callSid || '').slice(0, 10));
+          break;
+        case 'turn':
+          addTurn(e.role === 'caller' ? 'caller' : 'agent', e.text);
+          break;
+        case 'tool':
+          addTool(e.detail, e.name === 'transfer_to_oncall' ? 'handoff' : '');
+          break;
+        case 'job.booked':
+          addTool('JOB BOOKED · ' + e.jobId + ' · ' + e.summary, 'booked');
+          refreshStats();
+          refreshJobs();
+          break;
+        case 'call.ended':
+          addSys('call ended · ' + e.outcome);
+          state.textContent = 'idle';
+          dot.classList.add('idle');
+          refreshStats();
+          refreshJobs();
+          break;
+      }
+    };
+    es.onerror = () => {
+      state.textContent = 'reconnecting';
+      dot.classList.add('idle');
+      setTimeout(() => { es.close(); connect(); }, 3000);
+    };
+  }
+
+  refreshStats();
+  refreshJobs();
+  refreshHealth();
+  connect();
+  setInterval(refreshStats, 5000);
+  setInterval(refreshJobs, 8000);
+  setInterval(refreshHealth, 15000);
+</script>
+</body>
+</html>

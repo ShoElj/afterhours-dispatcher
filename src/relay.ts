@@ -1,0 +1,382 @@
+import type { WebSocket } from 'ws';
+import { Agent, TurnEnded, type ToolInvocation } from './agent.js';
+import { buildCallContext, buildSystemPrompt } from './prompt.js';
+import { runTool, summariseToolCall, type ToolContext } from './tools.js';
+import * as store from './db.js';
+import { config } from './config.js';
+import { publish } from './events.js';
+
+const agent = new Agent({
+  apiKey: config.openai.apiKey,
+  model: config.openai.model,
+  fallbackModels: config.openai.fallbackModels,
+  mock: config.mockLlm,
+});
+
+export const activeModel = () => agent.activeModel;
+
+type RelayMessage = {
+  type: string;
+  voicePrompt?: string;
+  last?: boolean;
+  utteranceUntilInterrupt?: string;
+  digit?: string;
+  callSid?: string;
+  from?: string;
+  to?: string;
+  connectionType?: 'initial' | 'reconnect';
+  reconnectAttempt?: number;
+  description?: string;
+};
+
+type Session = {
+  callSid: string;
+  from: string;
+  ws: WebSocket;
+  conversation: Record<string, unknown>[];
+  abort: AbortController | null;
+  chain: Promise<void>;
+  assistantText: string;
+  silenceTimer: NodeJS.Timeout | null;
+  nudges: number;
+  ended: boolean;
+  bookedJobId: string | null;
+  transfer: { reason: string; summary: string } | null;
+  turnCount: number;
+};
+
+const sessions = new Map<string, Session>();
+
+function nowShiftedIso(): { now: Date } {
+  return { now: new Date() };
+}
+
+function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
+  if (ws.readyState !== ws.OPEN) return;
+  ws.send(JSON.stringify(payload));
+}
+
+function sendText(ws: WebSocket, token: string, last: boolean): void {
+  sendJson(ws, { type: 'text', token, last });
+}
+
+function clearSilence(session: Session): void {
+  if (session.silenceTimer) {
+    clearTimeout(session.silenceTimer);
+    session.silenceTimer = null;
+  }
+}
+
+/** Dead air is the most common voice-agent failure. Prompt once, then hang up
+ *  politely instead of leaving the caller listening to nothing. */
+function scheduleSilenceCheck(session: Session): void {
+  clearSilence(session);
+  if (session.ended) return;
+
+  session.silenceTimer = setTimeout(() => {
+    if (session.ended || session.abort) return;
+
+    if (session.nudges === 0) {
+      session.nudges = 1;
+      const line = 'Are you still there?';
+      sendText(session.ws, line, true);
+      store.addTurn(session.callSid, 'agent', line);
+      publish({ kind: 'turn', callSid: session.callSid, role: 'agent', text: line, at: new Date().toISOString() });
+      scheduleSilenceCheck(session);
+      return;
+    }
+
+    endSession(session, 'caller_went_silent');
+  }, config.silencePromptMs);
+}
+
+function endSession(session: Session, reason: string): void {
+  if (session.ended) return;
+  session.ended = true;
+  clearSilence(session);
+  session.abort?.abort();
+  store.endCall(session.callSid, session.transfer ? 'transferred' : reason);
+  publish({
+    kind: 'call.ended',
+    callSid: session.callSid,
+    outcome: session.transfer ? 'transferred' : reason,
+    at: new Date().toISOString(),
+  });
+
+  sendJson(session.ws, {
+    type: 'end',
+    handoffData: JSON.stringify({
+      reason: session.transfer?.reason ?? reason,
+      summary: session.transfer?.summary ?? 'Call completed by the automated dispatcher.',
+      jobId: session.bookedJobId,
+      model: agent.activeModel,
+    }),
+  });
+}
+
+function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean): Session {
+  const callSid = String(message.callSid ?? `unknown-${Date.now()}`);
+  const existing = sessions.get(callSid);
+
+  if (existing && isReconnect) {
+    // Twilio replays buffered events after a drop; keep the transcript we have.
+    existing.ws = ws;
+    existing.nudges = 0;
+    existing.ended = false;
+    console.log(`[relay] reconnect for ${callSid} (attempt ${message.reconnectAttempt ?? 1})`);
+    scheduleSilenceCheck(existing);
+    return existing;
+  }
+
+  const from = String(message.from ?? '');
+  const context = buildCallContext({
+    fromNumber: from,
+    existingJobs: store
+      .jobsByPhone(from)
+      .map((job) => ({ job_id: job.id, trade: job.trade, when: job.when_spoken, status: job.status })),
+  });
+
+  const session: Session = {
+    callSid,
+    from,
+    ws,
+    conversation: [{ role: 'developer', content: context }],
+    abort: null,
+    chain: Promise.resolve(),
+    assistantText: '',
+    silenceTimer: null,
+    nudges: 0,
+    ended: false,
+    bookedJobId: null,
+    transfer: null,
+    turnCount: 0,
+  };
+
+  sessions.set(callSid, session);
+  store.startCall(callSid, from);
+  publish({ kind: 'call.started', callSid, from, at: new Date().toISOString() });
+  console.log(`[relay] call ${callSid} from ${from || 'unknown'}`);
+  scheduleSilenceCheck(session);
+  return session;
+}
+
+async function runTurn(session: Session, callerText: string): Promise<void> {
+  if (session.ended) return;
+
+  clearSilence(session);
+  session.abort?.abort();
+
+  const abort = new AbortController();
+  session.abort = abort;
+  session.assistantText = '';
+
+  if (callerText.trim()) {
+    session.conversation.push({ role: 'user', content: callerText });
+    store.addTurn(session.callSid, 'caller', callerText);
+    publish({
+      kind: 'turn',
+      callSid: session.callSid,
+      role: 'caller',
+      text: callerText,
+      at: new Date().toISOString(),
+    });
+  }
+
+  const ctx: ToolContext = {
+    callSid: session.callSid,
+    fromNumber: session.from,
+    bookedJobId: session.bookedJobId,
+  };
+
+  try {
+    await agent.runTurn(session.conversation, buildSystemPrompt(nowShiftedIso().now), {
+      signal: abort.signal,
+      onToken: (token) => {
+        if (abort.signal.aborted) return;
+        session.assistantText += token;
+        sendText(session.ws, token, false);
+      },
+      onTool: async (call: ToolInvocation) => {
+        const result = await runTool(call.name, call.args, ctx);
+        session.bookedJobId = ctx.bookedJobId;
+
+        publish({
+          kind: 'tool',
+          callSid: session.callSid,
+          name: call.name,
+          detail: summariseToolCall(call.name, call.args),
+          at: new Date().toISOString(),
+        });
+
+        if (call.name === 'book_appointment') {
+          const output = result.output as { booked?: boolean; job_id?: string; technician?: string; when?: string };
+          if (output.booked && output.job_id) {
+            publish({
+              kind: 'job.booked',
+              callSid: session.callSid,
+              jobId: output.job_id,
+              summary: `${output.technician ?? 'technician'} · ${output.when ?? ''}`,
+              at: new Date().toISOString(),
+            });
+          }
+        }
+
+        if (result.transfer) {
+          session.transfer = result.transfer;
+          return { output: result.output, stop: true };
+        }
+        return { output: result.output };
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof TurnEnded)) {
+      console.error('[relay] turn failed', error);
+      const line = 'Sorry, I hit a snag on my end. Could you say that once more?';
+      session.assistantText += line;
+      sendText(session.ws, line, false);
+    }
+  } finally {
+    if (session.abort === abort) session.abort = null;
+  }
+
+  // Interrupted: Twilio already stopped playback, so do not close the utterance.
+  if (abort.signal.aborted) return;
+
+  sendText(session.ws, '', true);
+
+  const heard = session.assistantText.trim();
+  if (heard) {
+    store.addTurn(session.callSid, 'agent', heard);
+    publish({
+      kind: 'turn',
+      callSid: session.callSid,
+      role: 'agent',
+      text: heard,
+      at: new Date().toISOString(),
+    });
+  }
+  session.assistantText = '';
+  session.turnCount += 1;
+
+  if (session.transfer) {
+    const line = 'One moment, connecting you now.';
+    sendText(session.ws, line, false);
+    setTimeout(() => endSession(session, session.transfer?.reason ?? 'transfer'), 900);
+    return;
+  }
+
+  scheduleSilenceCheck(session);
+}
+
+function handleInterrupt(session: Session, utterance: string): void {
+  session.abort?.abort();
+  session.abort = null;
+  clearSilence(session);
+
+  const partial = session.assistantText;
+  const interruptedAt = partial.indexOf(utterance);
+
+  // Record only what the caller actually heard, so the model does not build on
+  // words that were cut off mid-sentence.
+  if (partial.trim()) {
+    const kept = interruptedAt >= 0 ? partial.slice(0, interruptedAt + utterance.length) : partial;
+    session.conversation.push({ role: 'assistant', content: kept });
+    publish({
+      kind: 'turn',
+      callSid: session.callSid,
+      role: 'agent',
+      text: `${kept} [interrupted]`,
+      at: new Date().toISOString(),
+    });
+  }
+
+  session.assistantText = '';
+  scheduleSilenceCheck(session);
+}
+
+export function handleRelayMessage(ws: WebSocket, raw: string): void {
+  let message: RelayMessage;
+  try {
+    message = JSON.parse(raw) as RelayMessage;
+  } catch {
+    console.warn('[relay] unparseable message');
+    return;
+  }
+
+  switch (message.type) {
+    case 'setup': {
+      const session = startSession(ws, message, message.connectionType === 'reconnect');
+      if (message.connectionType === 'reconnect') {
+        sendText(ws, 'Sorry about that, I am still here.', true);
+      }
+      break;
+    }
+
+    case 'prompt': {
+      if (message.last !== true) return; // partial transcripts are ignored
+      const session = sessions.get(String(message.callSid ?? '')) ?? findSessionBySocket(ws);
+      if (!session) return;
+      const text = String(message.voicePrompt ?? '').trim();
+      if (!text) return;
+      session.chain = session.chain
+        .then(() => runTurn(session, text))
+        .catch((error) => console.error('[relay] queued turn failed', error));
+      break;
+    }
+
+    case 'interrupt': {
+      const session = findSessionBySocket(ws);
+      if (session) handleInterrupt(session, String(message.utteranceUntilInterrupt ?? ''));
+      break;
+    }
+
+    case 'dtmf': {
+      const session = findSessionBySocket(ws);
+      if (session) {
+        publish({
+          kind: 'tool',
+          callSid: session.callSid,
+          name: 'dtmf',
+          detail: `key ${message.digit}`,
+          at: new Date().toISOString(),
+        });
+      }
+      break;
+    }
+
+    case 'error': {
+      console.error('[relay] twilio error:', message.description);
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+function findSessionBySocket(ws: WebSocket): Session | undefined {
+  for (const session of sessions.values()) {
+    if (session.ws === ws) return session;
+  }
+  return undefined;
+}
+
+export function handleRelayClose(ws: WebSocket): void {
+  const session = findSessionBySocket(ws);
+  if (!session) return;
+  clearSilence(session);
+  session.abort?.abort();
+
+  if (!session.ended) {
+    const outcome = session.transfer ? 'transferred' : session.bookedJobId ? 'booked' : 'hung_up';
+    store.endCall(session.callSid, outcome);
+    publish({ kind: 'call.ended', callSid: session.callSid, outcome, at: new Date().toISOString() });
+  }
+
+  sessions.delete(session.callSid);
+  console.log(`[relay] call ${session.callSid} closed`);
+}
+
+export function sessionCount(): number {
+  return sessions.size;
+}

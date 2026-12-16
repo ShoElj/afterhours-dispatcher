@@ -1,0 +1,35 @@
+{
+  "name": "afterhours-dispatcher",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AfterHours — a real-time voice AI dispatcher that answers after-hours emergency calls for home service trades and books the job on the call.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "simulate": "tsx scripts/simulate.ts",
+    "selftest": "tsx scripts/selftest.ts",
+    "reset": "tsx scripts/reset.ts"
+  },
+  "dependencies": {
+    "@fastify/formbody": "^8.0.2",
+    "@fastify/websocket": "^11.0.2",
+    "dotenv": "^17.2.3",
+    "fastify": "^5.6.2",
+    "openai": "^6.9.1",
+    "twilio": "^5.10.5",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}
