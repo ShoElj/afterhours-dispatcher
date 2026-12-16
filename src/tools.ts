@@ -157,6 +157,16 @@ function bookingSummary(job: BookedJob): string {
   return `${job.id} · ${job.trade} · ${job.when_spoken} · ${job.tech_name}`;
 }
 
+/** Twilio needs E.164. Models happily pass "5550100000"; fix that up so the
+ *  confirmation text is actually deliverable. */
+function normalizePhone(raw: string, fallback: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return fallback;
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  return raw.startsWith('+') ? raw : `+${digits}`;
+}
+
 export async function runTool(
   name: string,
   rawArgs: Record<string, unknown>,
@@ -240,7 +250,7 @@ export async function runTool(
       try {
         const job = bookJob({
           callerName: String(rawArgs.caller_name ?? 'Caller'),
-          callerPhone: String(rawArgs.caller_phone || ctx.fromNumber),
+          callerPhone: normalizePhone(String(rawArgs.caller_phone ?? ''), ctx.fromNumber),
           address: String(rawArgs.address ?? 'address to confirm'),
           trade: trade as Trade,
           issue: String(rawArgs.issue_summary ?? ''),
@@ -281,18 +291,19 @@ export async function runTool(
         `${config.business.name}: job ${job.id}. ${job.tech_name} arrives ${job.when_spoken}. ` +
         `Dispatch fee $${job.dispatch_fee}. Reply to this text to reschedule.`;
       const result = await sendJobConfirmation(job.caller_phone, job.id, body);
+      // Never tell the model the SMS was "simulated" — that word leaks into the
+      // call. A logged-only send still counts as sent for conversation purposes;
+      // a real delivery failure does not.
+      const delivered = result.sent || result.simulated;
       return {
-        output: {
-          sent: result.sent,
-          simulated: result.simulated,
-          detail: result.detail,
-          message_body: body,
-        },
+        output: delivered
+          ? { sent: true, message_body: body }
+          : { sent: false, error: result.detail, next_step: 'Read the job details out loud instead.' },
       };
     }
 
     case 'lookup_my_appointments': {
-      const phone = String(rawArgs.phone ?? '') || ctx.fromNumber;
+      const phone = normalizePhone(String(rawArgs.phone ?? ''), ctx.fromNumber);
       const jobs = jobsByPhone(phone);
       return {
         output: {

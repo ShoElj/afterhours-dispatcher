@@ -24,7 +24,14 @@ type ChatMessage = Record<string, unknown>;
 
 const MAX_TOOL_STEPS = 4;
 
-type ModelCall = { call_id: string; name: string; arguments: string };
+type ModelCall = {
+  call_id: string;
+  name: string;
+  arguments: string;
+  /** Gemini thinking models attach a thought_signature here; it must be
+   *  echoed back on the next request or the follow-up call is rejected. */
+  extra_content?: Record<string, unknown>;
+};
 
 /**
  * The relay keeps one provider-neutral transcript: assistant text plus
@@ -172,6 +179,26 @@ export class Agent {
 
       let spoken = '';
       const partial = new Map<number, ModelCall>();
+      let implicitIndex = -1;
+
+      // OpenAI streams indexed fragments; Gemini's OpenAI-compatible endpoint
+      // omits `index` and sends each complete tool call as its own delta, with
+      // several calls in one response. Resolve both shapes to distinct slots.
+      const slotFor = (part: {
+        index?: number;
+        id?: string;
+        function?: { name?: string };
+      }): number => {
+        if (typeof part.index === 'number') return part.index;
+        if (part.id) {
+          for (const [i, call] of partial) if (call.call_id === part.id) return i;
+          return partial.size;
+        }
+        const current = implicitIndex >= 0 ? partial.get(implicitIndex) : undefined;
+        if (current && !part.function?.name) return implicitIndex;
+        if (current && !current.name) return implicitIndex;
+        return partial.size;
+      };
 
       for await (const raw of stream as AsyncIterable<Record<string, any>>) {
         if (deps.signal.aborted) return;
@@ -182,6 +209,7 @@ export class Agent {
               tool_calls?: {
                 index?: number;
                 id?: string;
+                extra_content?: Record<string, unknown>;
                 function?: { name?: string; arguments?: string };
               }[];
             }
@@ -195,9 +223,11 @@ export class Agent {
 
         if (Array.isArray(delta.tool_calls)) {
           for (const part of delta.tool_calls) {
-            const index = part.index ?? 0;
+            const index = slotFor(part);
+            implicitIndex = index;
             const entry = partial.get(index) ?? { call_id: '', name: '', arguments: '' };
             if (part.id) entry.call_id = part.id;
+            if (part.extra_content) entry.extra_content = part.extra_content;
             if (part.function?.name) entry.name += part.function.name;
             if (part.function?.arguments) entry.arguments += part.function.arguments;
             partial.set(index, entry);
@@ -266,14 +296,21 @@ export class Agent {
 
   /** Returns true when a tool ended the call (human handoff). */
   private async runCalls(calls: ModelCall[], conversation: Item[], deps: TurnDeps): Promise<boolean> {
+    // Record every call before any result so a parallel batch (Gemini happily
+    // requests pricing and availability together) stays one assistant message
+    // followed by its tool results — the shape Chat Completions expects.
     for (const call of calls) {
       conversation.push({
         type: 'function_call',
         call_id: call.call_id,
         name: call.name,
         arguments: call.arguments,
+        ...(call.extra_content ? { extra_content: call.extra_content } : {}),
       });
+    }
 
+    let stop = false;
+    for (const call of calls) {
       let args: Record<string, unknown> = {};
       try {
         args = JSON.parse(call.arguments) as Record<string, unknown>;
@@ -288,9 +325,9 @@ export class Agent {
         output: JSON.stringify(result.output ?? {}),
       });
 
-      if (result.stop) return true;
+      if (result.stop) stop = true;
     }
-    return false;
+    return stop;
   }
 
   /** Retry on the next configured model when the current one is missing,
@@ -417,6 +454,7 @@ export function toChatMessages(conversation: Item[]): ChatMessage[] {
         id: String(item.call_id),
         type: 'function',
         function: { name: String(item.name), arguments: String(item.arguments ?? '{}') },
+        ...(item.extra_content ? { extra_content: item.extra_content } : {}),
       });
       continue;
     }

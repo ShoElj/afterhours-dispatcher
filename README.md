@@ -108,7 +108,7 @@ Open <http://localhost:8080> for the console: live transcript, tool calls, job b
 | --- | --- |
 | `PUBLIC_URL` | Public origin, no trailing slash. Drives both the TwiML action URL and the `wss://` relay URL. |
 | `GEMINI_API_KEY` | Free-tier Gemini key from [AI Studio](https://aistudio.google.com/apikey). Used via Gemini's OpenAI-compatible Chat Completions endpoint. Absent (and no OpenAI key) → mock brain. |
-| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | Defaults to `gemini-2.5-flash`, falling back to `gemini-2.0-flash`, `gemini-2.5-flash-lite` on 404/429/503. |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | Defaults to `gemini-2.5-flash`, falling back to `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite` on 404/429/503. |
 | `OPENAI_API_KEY` | OpenAI Responses API key (alternative to Gemini). |
 | `OPENAI_MODEL` / `OPENAI_FALLBACK_MODELS` | Defaults to `gpt-5.4-mini`, with automatic fallback to `gpt-4o-mini`, `gpt-4.1-mini` if unavailable. |
 | `LLM_PROVIDER` | `openai` \| `gemini` \| `compatible` \| `mock`. Unset → first available key wins (OpenAI, then Gemini, then mock). |

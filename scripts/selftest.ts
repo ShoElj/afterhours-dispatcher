@@ -101,15 +101,32 @@ const chat = toChatMessages([
   { role: 'developer', content: 'caller is on +15550000000' },
   { role: 'user', content: 'my sink is leaking' },
   { role: 'assistant', content: 'Let me check the board.' },
-  { type: 'function_call', call_id: 'c1', name: 'find_appointments', arguments: '{"trade":"plumbing"}' },
+  {
+    type: 'function_call',
+    call_id: 'c1',
+    name: 'find_appointments',
+    arguments: '{"trade":"plumbing"}',
+    extra_content: { google: { thought_signature: 'sig-abc' } },
+  },
   { type: 'function_call_output', call_id: 'c1', output: '{"choices":[]}' },
   { role: 'assistant', content: 'Booked.' },
 ]) as any[];
 check('developer context becomes a system message', chat[0]?.role === 'system');
 check('assistant text and tool call share one message', chat[2]?.role === 'assistant' && chat[2]?.content === 'Let me check the board.' && chat[2]?.tool_calls?.[0]?.function?.name === 'find_appointments');
+check('Gemini thought_signature is preserved on the tool call', chat[2]?.tool_calls?.[0]?.extra_content?.google?.thought_signature === 'sig-abc');
 check('tool result becomes a tool message', chat[3]?.role === 'tool' && chat[3]?.tool_call_id === 'c1');
 check('no duplicate assistant message after a tool call', chat.length === 5, JSON.stringify(chat.length));
 check('final assistant text survives', chat[4]?.content === 'Booked.');
+
+const parallel = toChatMessages([
+  { type: 'function_call', call_id: 'p1', name: 'get_service_pricing', arguments: '{}', extra_content: { google: { thought_signature: 's1' } } },
+  { type: 'function_call', call_id: 'p2', name: 'find_appointments', arguments: '{}' },
+  { type: 'function_call_output', call_id: 'p1', output: '{}' },
+  { type: 'function_call_output', call_id: 'p2', output: '{}' },
+]) as any[];
+check('parallel tool calls share one assistant message', parallel[0]?.tool_calls?.length === 2 && parallel[0]?.tool_calls?.[0]?.function?.name === 'get_service_pricing');
+check('signature stays on the first call only', parallel[0]?.tool_calls?.[0]?.extra_content?.google?.thought_signature === 's1' && parallel[0]?.tool_calls?.[1]?.extra_content === undefined);
+check('parallel tool results follow as separate tool messages', parallel.length === 3 && parallel[1]?.tool_call_id === 'p1' && parallel[2]?.tool_call_id === 'p2');
 
 console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`);
 process.exit(failures === 0 ? 0 : 1);

@@ -7,10 +7,14 @@
  *
  *   npm run simulate
  *   npm run simulate "There's water everywhere under my sink"
+ *
+ * Point it at the deployed server instead of localhost with:
+ *   WS_URL=wss://afterhours-kjkx.onrender.com/ws npm run simulate
  */
 import WebSocket from 'ws';
 
 const port = process.env.PORT ?? '8080';
+const target = process.env.WS_URL ?? `ws://localhost:${port}/ws`;
 const prompts = process.argv.slice(2);
 const script =
   prompts.length > 0
@@ -22,7 +26,7 @@ const script =
         'Thanks, bye.',
       ];
 
-const ws = new WebSocket(`ws://localhost:${port}/ws`);
+const ws = new WebSocket(target);
 let sent = 0;
 
 ws.on('open', () => {

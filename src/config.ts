@@ -70,7 +70,7 @@ function resolveLlm(): {
         apiKey: geminiKey,
         baseURL: process.env.GEMINI_BASE_URL || GEMINI_BASE_URL,
         model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-2.0-flash,gemini-2.5-flash-lite'),
+        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-3.1-flash-lite,gemini-3.5-flash-lite'),
       };
     case 'compatible':
       return {
