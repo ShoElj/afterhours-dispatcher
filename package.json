@@ -6,7 +6,7 @@
   "description": "AfterHours — a real-time voice AI dispatcher that answers after-hours emergency calls for home service trades and books the job on the call.",
   "license": "MIT",
   "engines": {
-    "node": ">=22.5"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",

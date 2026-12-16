@@ -41,7 +41,7 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
             │  WSS  (Twilio owns STT, TTS, barge-in, turn-taking)
             ▼
 ┌────────────────────────────────────────────────────────┐
-│  AfterHours server (Node 22+, Fastify)                 │
+│  AfterHours server (Node 24+, Fastify)                 │
 │                                                        │
 │   /ws  ── relay.ts ──► agent.ts ──► OpenAI Responses    │
 │          session state     │        (streamed tokens)  │
