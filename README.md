@@ -88,6 +88,8 @@ npm run simulate "my breaker keeps tripping"
 npm run selftest                 # dispatch-board logic, 19 checks, no network
 ```
 
+Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working.
+
 Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value.
 
 ## Wiring it to a phone number
@@ -152,8 +154,12 @@ src/
 public/
   dashboard.html  ops console, no build step
 scripts/
-  simulate.ts  speaks the relay protocol at a local server
-  selftest.ts  dispatch-board checks
+  simulate.ts     speaks the relay protocol at a local server
+  selftest.ts     dispatch-board checks
+  integration.ts  barge-in and session-recovery checks over a real socket
+docs/
+  demo-script.md  shot list for the under-3-minute video
+  submission.md   Devpost copy, judge instructions, first-call checklist
 ```
 
 ## Design notes

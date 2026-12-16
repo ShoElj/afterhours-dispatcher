@@ -281,6 +281,7 @@ function handleInterrupt(session: Session, utterance: string): void {
   if (partial.trim()) {
     const kept = interruptedAt >= 0 ? partial.slice(0, interruptedAt + utterance.length) : partial;
     session.conversation.push({ role: 'assistant', content: kept });
+    store.addTurn(session.callSid, 'agent', `${kept} [interrupted]`);
     publish({
       kind: 'turn',
       callSid: session.callSid,

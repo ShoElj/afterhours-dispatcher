@@ -186,10 +186,22 @@ export class Agent {
       }
     };
 
-    const say = (text: string) => deps.onToken(text);
+    const say = async (text: string) => {
+      const delayMs = Number(process.env.MOCK_TOKEN_DELAY_MS ?? 0);
+      if (!delayMs) {
+        deps.onToken(text);
+        return;
+      }
+      // Word-by-word pacing so barge-in can be exercised over a real socket.
+      for (const word of text.split(/(?<= )/)) {
+        if (deps.signal.aborted) return;
+        deps.onToken(word);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    };
 
     if (!outputFor('find_appointments')) {
-      say('Plumbing emergency, got it. Let me check who is on call. ');
+      await say('Plumbing emergency, got it. Let me check who is on call. ');
       const result = await deps.onTool({
         name: 'find_appointments',
         args: { trade: 'plumbing', urgency: 'emergency', preferred_day: null },
@@ -197,7 +209,7 @@ export class Agent {
       conversation.push({ type: 'function_call', call_id: 'mock-1', name: 'find_appointments', arguments: '{}' });
       conversation.push({ type: 'function_call_output', call_id: 'mock-1', output: JSON.stringify(result.output) });
       const tech = (result.output as any)?.on_call_technician ?? 'our on-call plumber';
-      say(`I can have ${tech} at your place within ninety minutes.`);
+      await say(`I can have ${tech} at your place within ninety minutes.`);
       return;
     }
 
@@ -217,11 +229,11 @@ export class Agent {
       conversation.push({ type: 'function_call', call_id: 'mock-2', name: 'book_appointment', arguments: '{}' });
       conversation.push({ type: 'function_call_output', call_id: 'mock-2', output: JSON.stringify(result.output) });
       const booked = result.output as any;
-      say(booked?.booked ? `You're booked, job ${booked.job_id}. ${booked.technician} is on the way.` : 'That did not go through.');
+      await say(booked?.booked ? `You're booked, job ${booked.job_id}. ${booked.technician} is on the way.` : 'That did not go through.');
       return;
     }
 
-    say('That is everything on my side. Thanks for calling.');
+    await say('That is everything on my side. Thanks for calling.');
     await deps.onTool({ name: 'send_confirmation_text', args: { job_id: '' } });
   }
 }
