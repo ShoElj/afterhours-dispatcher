@@ -93,6 +93,8 @@
   let active = false;
   let speaking = false;
   let listening = false;
+  let micBlocked = false; // permission denied or no recognizer: typed fallback only
+  const HINT_DEFAULT = 'Uses your browser\'s speech recognition and speech synthesis. Chrome or Edge work best.';
   let pending = '';       // tokens accumulated for the current agent turn
   let lastAgentLine = ''; // used to reject the mic hearing Dana's own voice
   let speechSeq = 0;      // guards callbacks from a cancelled utterance
@@ -131,22 +133,33 @@
     return text.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
   }
 
+  function compactSpeech(text) {
+    return text.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  }
+
   /** The mic can hear the speakers. If the transcript is Dana's own line coming
    *  back, drop it instead of treating it as the caller. */
   function looksLikeEcho(text) {
     const heard = normalizeSpeech(text);
     const said = normalizeSpeech(lastAgentLine);
     if (heard.length < 8 || !said) return false;
-    if (said.includes(heard)) return true;
+    // Character-level containment also catches "shut off" vs "shutoff" and
+    // small punctuation differences from the recognizer.
+    const heardCompact = compactSpeech(text);
+    if (heardCompact.length >= 12 && compactSpeech(lastAgentLine).includes(heardCompact)) return true;
     const saidWords = said.split(' ');
     const words = heard.split(' ').filter((w) => w.length > 2);
     if (words.length < 4) return false;
     const hits = words.filter((w) => saidWords.includes(w)).length;
-    return hits / words.length >= 0.8;
+    return hits / words.length >= 0.7;
   }
 
   function speak(text) {
-    if (!text.trim()) { startListening(); return; }
+    if (!text.trim()) {
+      if (micBlocked) setStatus('type below');
+      else startListening();
+      return;
+    }
     // Never leave the microphone running while Dana talks: on laptop speakers
     // the recognizer happily transcribes the agent and sends it back as the
     // caller, which derails the whole call.
@@ -161,8 +174,10 @@
     const done = () => {
       if (seq !== speechSeq) return; // a newer line replaced this one
       speaking = false;
+      if (!active) return;
+      if (micBlocked) { setStatus('type below'); return; }
       // Let the speaker tail decay before opening the mic again.
-      if (active) setTimeout(startListening, 350);
+      setTimeout(startListening, 350);
     };
     utterance.onend = done;
     utterance.onerror = done;
@@ -171,7 +186,7 @@
   }
 
   function startListening() {
-    if (!active || speaking || !recognition || listening) return;
+    if (!active || speaking || micBlocked || !recognition || listening) return;
     try {
       recognition.start();
       listening = true;
@@ -200,6 +215,7 @@
 
   function setupRecognition() {
     if (!SpeechRecognition) {
+      micBlocked = true;
       hint.textContent = 'This browser has no speech recognition — type the caller lines below instead.';
       return;
     }
@@ -221,14 +237,16 @@
     recognition.onend = () => {
       listening = false;
       // Silence with no result: keep the line open, try again unless the agent is talking.
-      if (active && !speaking && statusEl.textContent !== 'thinking…') {
+      if (active && !speaking && !micBlocked && statusEl.textContent !== 'thinking…') {
         setTimeout(startListening, 350);
       }
     };
     recognition.onerror = (event) => {
       listening = false;
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        hint.textContent = 'Microphone blocked. Allow mic access and reload, or type below.';
+        micBlocked = true;
+        hint.textContent = 'Microphone blocked. Allow mic access and reload — or just type below, the call works the same.';
+        if (active && !speaking) setStatus('type below');
       }
     };
   }
@@ -236,7 +254,8 @@
   function connect() {
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     ws = new WebSocket(`${scheme}://${location.host}/ws`);
-    const from = '+1555' + String(Math.floor(100000 + Math.random() * 899999));
+    // +1 555 XXX XXXX: seven random digits after the 555 area code, valid E.164.
+    const from = '+1555' + String(Math.floor(1000000 + Math.random() * 8999999));
 
     ws.onopen = () => {
       ws.send(JSON.stringify({
@@ -296,6 +315,8 @@
     speechSynthesis.cancel();
     active = true;
     speaking = false;
+    micBlocked = false;
+    hint.textContent = HINT_DEFAULT;
     lastAgentLine = '';
     pending = '';
     feed.innerHTML = '';
