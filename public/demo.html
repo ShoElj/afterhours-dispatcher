@@ -94,6 +94,8 @@
   let speaking = false;
   let listening = false;
   let pending = '';       // tokens accumulated for the current agent turn
+  let lastAgentLine = ''; // used to reject the mic hearing Dana's own voice
+  let speechSeq = 0;      // guards callbacks from a cancelled utterance
   let voice = null;
 
   function pickVoice() {
@@ -125,18 +127,45 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
+  function normalizeSpeech(text) {
+    return text.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /** The mic can hear the speakers. If the transcript is Dana's own line coming
+   *  back, drop it instead of treating it as the caller. */
+  function looksLikeEcho(text) {
+    const heard = normalizeSpeech(text);
+    const said = normalizeSpeech(lastAgentLine);
+    if (heard.length < 8 || !said) return false;
+    if (said.includes(heard)) return true;
+    const saidWords = said.split(' ');
+    const words = heard.split(' ').filter((w) => w.length > 2);
+    if (words.length < 4) return false;
+    const hits = words.filter((w) => saidWords.includes(w)).length;
+    return hits / words.length >= 0.8;
+  }
+
   function speak(text) {
     if (!text.trim()) { startListening(); return; }
+    // Never leave the microphone running while Dana talks: on laptop speakers
+    // the recognizer happily transcribes the agent and sends it back as the
+    // caller, which derails the whole call.
+    stopListening(true);
     speaking = true;
+    lastAgentLine = text;
+    const seq = ++speechSeq;
     setStatus('agent speaking', 'speak');
     const utterance = new SpeechSynthesisUtterance(text);
     if (voice) utterance.voice = voice;
     utterance.rate = 1.02;
-    utterance.onend = () => {
+    const done = () => {
+      if (seq !== speechSeq) return; // a newer line replaced this one
       speaking = false;
-      if (active) startListening();
+      // Let the speaker tail decay before opening the mic again.
+      if (active) setTimeout(startListening, 350);
     };
-    utterance.onerror = () => { speaking = false; if (active) startListening(); };
+    utterance.onend = done;
+    utterance.onerror = done;
     speechSynthesis.cancel();
     speechSynthesis.speak(utterance);
   }
@@ -150,14 +179,19 @@
     } catch { /* already started */ }
   }
 
-  function stopListening() {
+  function stopListening(abort = false) {
     if (!recognition) return;
-    try { recognition.stop(); } catch {}
+    try { abort ? recognition.abort() : recognition.stop(); } catch {}
     listening = false;
   }
 
   function sendCallerText(text) {
     if (!active || !ws || ws.readyState !== WebSocket.OPEN || !text.trim()) return;
+    // A new caller turn interrupts whatever Dana was saying, like a real call.
+    speechSeq += 1;
+    speechSynthesis.cancel();
+    speaking = false;
+    stopListening(true);
     bubble('caller', text);
     pending = '';
     setStatus('thinking…', 'think');
@@ -177,6 +211,11 @@
 
     recognition.onresult = (event) => {
       const text = event.results[0][0].transcript;
+      if (looksLikeEcho(text)) {
+        system('ignored echo of the agent voice — use headphones or type below');
+        hint.textContent = 'Echo detected. Headphones give the cleanest demo; typing works too.';
+        return;
+      }
       sendCallerText(text);
     };
     recognition.onend = () => {
@@ -253,8 +292,11 @@
   }
 
   startBtn.onclick = () => {
+    speechSeq += 1;
     speechSynthesis.cancel();
     active = true;
+    speaking = false;
+    lastAgentLine = '';
     pending = '';
     feed.innerHTML = '';
     startBtn.disabled = true;

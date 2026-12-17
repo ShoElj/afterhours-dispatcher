@@ -76,9 +76,15 @@ function clearSilence(session: Session): void {
   }
 }
 
+/** Browser demo callers are reading and typing rather than holding a phone to
+ *  their ear, so give them much longer than a real caller before nudging. */
+function silenceDelay(session: Session): number {
+  return session.browserDemo ? Math.max(config.silencePromptMs, 30_000) : config.silencePromptMs;
+}
+
 /** Dead air is the most common voice-agent failure. Prompt once, then hang up
  *  politely instead of leaving the caller listening to nothing. */
-function scheduleSilenceCheck(session: Session, delayMs: number = config.silencePromptMs): void {
+function scheduleSilenceCheck(session: Session, delayMs: number = silenceDelay(session)): void {
   clearSilence(session);
   if (session.ended) return;
 
@@ -91,7 +97,7 @@ function scheduleSilenceCheck(session: Session, delayMs: number = config.silence
       sendText(session.ws, line, true);
       store.addTurn(session.callSid, 'agent', line);
       publish({ kind: 'turn', callSid: session.callSid, role: 'agent', text: line, at: new Date().toISOString() });
-      scheduleSilenceCheck(session);
+      scheduleSilenceCheck(session, delayMs);
       return;
     }
 
@@ -369,7 +375,7 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
         });
         // Speech synthesis takes a while to read the greeting; give the caller
         // time to answer before the standard dead-air nudge kicks in.
-        scheduleSilenceCheck(session, Math.max(config.silencePromptMs, 30_000));
+        scheduleSilenceCheck(session);
       }
       break;
     }
