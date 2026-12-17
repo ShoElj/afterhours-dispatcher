@@ -201,6 +201,8 @@
     } catch {}
   }
 
+  let liveCallSid = null;
+
   function connect() {
     const es = new EventSource('/api/events');
     es.onmessage = (event) => {
@@ -211,6 +213,7 @@
           addSys('listening for calls · model ' + e.model);
           break;
         case 'call.started':
+          liveCallSid = e.callSid || null;
           feed.innerHTML = '';
           state.textContent = 'on call';
           dot.classList.remove('idle');
@@ -228,6 +231,10 @@
           refreshJobs();
           break;
         case 'call.ended':
+          // A close event from the previous call can arrive after a new call
+          // has already started; do not mix it into the live call pane.
+          if (liveCallSid && e.callSid && e.callSid !== liveCallSid) break;
+          liveCallSid = null;
           addSys('call ended · ' + e.outcome);
           state.textContent = 'idle';
           dot.classList.add('idle');
