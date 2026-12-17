@@ -23,7 +23,9 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_THINKING_BUDGET
+        value: "0"
       - key: PUBLIC_URL
         sync: false
       - key: TWILIO_ACCOUNT_SID

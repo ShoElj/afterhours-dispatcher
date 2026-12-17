@@ -12,6 +12,7 @@ const agent = new Agent({
   baseURL: config.llm.baseURL,
   model: config.llm.model,
   fallbackModels: config.llm.fallbackModels,
+  thinkingBudget: config.llm.thinkingBudget,
   mock: config.mockLlm,
 });
 

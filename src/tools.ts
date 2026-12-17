@@ -38,7 +38,7 @@ export const toolDefs = [
     type: 'function' as const,
     name: 'get_service_pricing',
     description:
-      'Look up the published dispatch fee and typical repair range for a trade. Call this before quoting any money. Never invent prices.',
+      'Look up the published dispatch fee and typical repair range for a trade. Use when the caller asks about a price not already shown in the call notes, or to double-check. Never invent prices.',
     strict: true,
     parameters: {
       type: 'object',
@@ -73,7 +73,7 @@ export const toolDefs = [
     type: 'function' as const,
     name: 'book_appointment',
     description:
-      'Book the job on the dispatch board. Only call this after the caller has confirmed their name, a callback number, the service address, and the exact window. Returns a job id and technician.',
+      'Book the job on the dispatch board and automatically text the caller their confirmation. Only call this after the caller has confirmed their name, a callback number, the service address, and the chosen window (or, for an emergency, their go-ahead to dispatch the on-call technician). Returns a job id, technician, and confirmation text status.',
     strict: true,
     parameters: {
       type: 'object',
@@ -105,7 +105,7 @@ export const toolDefs = [
     type: 'function' as const,
     name: 'send_confirmation_text',
     description:
-      'Text the caller their job id, window, and technician. Call after booking, once the caller agrees to a text.',
+      'Resend the caller their job id, window, and technician by text. book_appointment already sends the confirmation automatically; use this only if the caller asks for the text again.',
     strict: true,
     parameters: {
       type: 'object',
@@ -155,6 +155,20 @@ export const toolDefs = [
 
 function bookingSummary(job: BookedJob): string {
   return `${job.id} · ${job.trade} · ${job.when_spoken} · ${job.tech_name}`;
+}
+
+function confirmationBody(job: BookedJob): string {
+  return (
+    `${config.business.name}: job ${job.id}. ${job.tech_name} arrives ${job.when_spoken}. ` +
+    `Dispatch fee $${job.dispatch_fee}. Reply to this text to reschedule.`
+  );
+}
+
+/** A logged-only send still counts as sent for conversation purposes; a real
+ *  delivery failure does not. Never tell the model the SMS was "simulated" —
+ *  that word leaks into the call. */
+function textDelivered(result: { sent: boolean; simulated: boolean }): boolean {
+  return result.sent || result.simulated;
 }
 
 /** Twilio needs E.164. Models happily pass "5550100000"; fix that up so the
@@ -260,6 +274,12 @@ export async function runTool(
 
         ctx.bookedJobId = job.id;
 
+        // Text the confirmation as part of booking so the caller gets it in the
+        // same turn. One fewer model round trip, and the text never depends on
+        // the caller remembering to ask for it.
+        const text = await sendJobConfirmation(job.caller_phone, job.id, confirmationBody(job));
+        const delivered = textDelivered(text);
+
         return {
           output: {
             booked: true,
@@ -268,6 +288,13 @@ export async function runTool(
             when: job.when_spoken,
             say_it_like: `You're booked. ${job.id}. ${job.tech_name} is out ${job.when_spoken}.`,
             dispatch_fee_usd: job.dispatch_fee,
+            confirmation_text_sent: delivered,
+            ...(delivered
+              ? {}
+              : {
+                  text_error: text.detail,
+                  next_step: 'Text failed. Say you could not send the text and read the job details out loud.',
+                }),
           },
         };
       } catch (error) {
@@ -287,16 +314,10 @@ export async function runTool(
       if (!job) {
         return { output: { sent: false, error: 'No matching job. Book first.' } };
       }
-      const body =
-        `${config.business.name}: job ${job.id}. ${job.tech_name} arrives ${job.when_spoken}. ` +
-        `Dispatch fee $${job.dispatch_fee}. Reply to this text to reschedule.`;
+      const body = confirmationBody(job);
       const result = await sendJobConfirmation(job.caller_phone, job.id, body);
-      // Never tell the model the SMS was "simulated" — that word leaks into the
-      // call. A logged-only send still counts as sent for conversation purposes;
-      // a real delivery failure does not.
-      const delivered = result.sent || result.simulated;
       return {
-        output: delivered
+        output: textDelivered(result)
           ? { sent: true, message_body: body }
           : { sent: false, error: result.detail, next_step: 'Read the job details out loud instead.' },
       };

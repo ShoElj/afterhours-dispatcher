@@ -66,14 +66,15 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
 
 Twilio handles the hard real-time parts — Deepgram transcription, TTS, interruption detection, semantic turn detection. This repo owns the conversation: the prompt, the tools, the state machine, and what happens when a caller goes quiet or cuts the agent off mid-sentence.
 
-### The four tools that do the work
+### The tools that do the work
 
 | Tool | Why it exists |
 | --- | --- |
 | `find_appointments` | The model cannot invent availability. Emergencies skip the board and go straight to the on-call tech. |
-| `book_appointment` | Writes the job, consumes the slot atomically, assigns a technician, returns what to say out loud. |
+| `book_appointment` | Writes the job, consumes the slot atomically, assigns a technician, and texts the confirmation in the same step. |
 | `get_service_pricing` | Keeps money honest: published dispatch fee plus a range, never a firm total. |
-| `send_confirmation_text` | Closes the loop with an SMS the caller can reply to. |
+| `send_confirmation_text` | Resends the SMS if the caller asks again — booking already sends the first one. |
+| `lookup_my_appointments` | Returning-caller memory by phone number. |
 | `transfer_to_oncall` | Ends the relay session with `handoffData`; the `<Connect>` action then dials a human. |
 
 ## Trying it locally
@@ -94,7 +95,7 @@ npm run selftest                 # dispatch-board + transcript checks, no networ
 
 Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working.
 
-Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses the browser's speech recognition and speech synthesis and speaks the same WebSocket protocol as Twilio.
+Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses the browser's speech recognition and speech synthesis, streams each sentence to audio as it arrives (so Dana starts talking before the whole reply is finished), and speaks the same WebSocket protocol as Twilio.
 
 ## Wiring it to a phone number
 
@@ -110,7 +111,8 @@ Open <http://localhost:8080> for the console: live transcript, tool calls, job b
 | --- | --- |
 | `PUBLIC_URL` | Public origin, no trailing slash. Drives both the TwiML action URL and the `wss://` relay URL. |
 | `GEMINI_API_KEY` | Free-tier Gemini key from [AI Studio](https://aistudio.google.com/apikey). Used via Gemini's OpenAI-compatible Chat Completions endpoint. Absent (and no OpenAI key) → mock brain. |
-| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | Defaults to `gemini-2.5-flash`, falling back to `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite` on 404/429/503. |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | Defaults to `gemini-3.5-flash-lite`, falling back to `gemini-3.1-flash-lite`, `gemini-2.5-flash` on 404/429/503. |
+| `GEMINI_THINKING_BUDGET` | Defaults to `0` on Gemini 2.5/3.1 models: skips the hidden thinking pass that added 4–5s per turn. Automatically omitted for models (like 3.5 Flash Lite) that reject the field. |
 | `OPENAI_API_KEY` | OpenAI Responses API key (alternative to Gemini). |
 | `OPENAI_MODEL` / `OPENAI_FALLBACK_MODELS` | Defaults to `gpt-5.4-mini`, with automatic fallback to `gpt-4o-mini`, `gpt-4.1-mini` if unavailable. |
 | `LLM_PROVIDER` | `openai` \| `gemini` \| `compatible` \| `mock`. Unset → first available key wins (OpenAI, then Gemini, then mock). |

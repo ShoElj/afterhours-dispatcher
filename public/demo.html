@@ -95,10 +95,17 @@
   let listening = false;
   let micBlocked = false; // permission denied or no recognizer: typed fallback only
   const HINT_DEFAULT = 'Uses your browser\'s speech recognition and speech synthesis. Chrome or Edge work best.';
-  let pending = '';       // tokens accumulated for the current agent turn
+  let turnText = '';      // tokens accumulated for the agent turn being spoken
+  let spokenChars = 0;    // how much of turnText has already been queued for speech
+  let liveBubble = null;  // agent bubble updated live while tokens stream in
+  let speakQueue = [];    // sentence-sized utterances waiting for TTS
   let lastAgentLine = ''; // used to reject the mic hearing Dana's own voice
   let speechSeq = 0;      // guards callbacks from a cancelled utterance
   let voice = null;
+
+  // Slightly slower and lower than default: warmer, calmer dispatcher voice.
+  const VOICE_RATE = 1.04;
+  const VOICE_PITCH = 0.95;
 
   function pickVoice() {
     const voices = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'));
@@ -154,35 +161,117 @@
     return hits / words.length >= 0.7;
   }
 
-  function speak(text) {
-    if (!text.trim()) {
-      if (micBlocked) setStatus('type below');
-      else startListening();
-      return;
+  function resetSpeech() {
+    speechSeq += 1;
+    speakQueue = [];
+    speechSynthesis.cancel();
+    speaking = false;
+  }
+
+  /** Queue a chunk for speech; split into sentences so pauses sound natural. */
+  function enqueueSpeech(text) {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    const pieces = clean.match(/[^.!?]+[.!?]+["')\]]*|[^.!?]+$/g) || [clean];
+    for (const piece of pieces) {
+      const p = piece.trim();
+      if (p) speakQueue.push(p);
     }
-    // Never leave the microphone running while Dana talks: on laptop speakers
-    // the recognizer happily transcribes the agent and sends it back as the
-    // caller, which derails the whole call.
-    stopListening(true);
-    speaking = true;
-    lastAgentLine = text;
-    const seq = ++speechSeq;
-    setStatus('agent speaking', 'speak');
-    const utterance = new SpeechSynthesisUtterance(text);
-    if (voice) utterance.voice = voice;
-    utterance.rate = 1.02;
-    const done = () => {
-      if (seq !== speechSeq) return; // a newer line replaced this one
+    if (!speaking) pumpSpeech();
+  }
+
+  /** Speak queued sentences one after another; reopen the mic only when empty.
+   *  Speaking sentence one while sentence two is still streaming cuts the
+   *  silence the caller hears after they finish talking. */
+  function pumpSpeech() {
+    const next = speakQueue.shift();
+    if (!next) {
       speaking = false;
       if (!active) return;
       if (micBlocked) { setStatus('type below'); return; }
       // Let the speaker tail decay before opening the mic again.
-      setTimeout(startListening, 350);
+      setTimeout(startListening, 300);
+      return;
+    }
+    if (!speaking) {
+      // Never leave the microphone running while Dana talks: on laptop speakers
+      // the recognizer happily transcribes the agent and sends it back as the
+      // caller, which derails the whole call.
+      stopListening(true);
+      if (active) setStatus('agent speaking', 'speak');
+    }
+    speaking = true;
+    const seq = speechSeq;
+    const utterance = new SpeechSynthesisUtterance(next);
+    if (voice) utterance.voice = voice;
+    utterance.rate = VOICE_RATE;
+    utterance.pitch = VOICE_PITCH;
+    const nextPiece = () => {
+      if (seq !== speechSeq) return; // interrupted or call ended
+      pumpSpeech();
     };
-    utterance.onend = done;
-    utterance.onerror = done;
-    speechSynthesis.cancel();
+    utterance.onend = nextPiece;
+    utterance.onerror = nextPiece;
     speechSynthesis.speak(utterance);
+  }
+
+  function feedAgentToken(token) {
+    turnText += token;
+    if (!liveBubble && turnText.trim()) {
+      liveBubble = document.createElement('div');
+      liveBubble.className = 'turn agent';
+      feed.appendChild(liveBubble);
+    }
+    if (liveBubble) {
+      liveBubble.textContent = turnText.trimStart();
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    // Flush complete sentences to TTS while the rest of the turn still streams.
+    const sentenceEnd = /[.!?]+["')\]]*\s+/g;
+    sentenceEnd.lastIndex = spokenChars;
+    let boundary = -1;
+    let match;
+    while ((match = sentenceEnd.exec(turnText))) boundary = match.index + match[0].length;
+    // A long clause with no punctuation should not leave the caller in silence.
+    if (boundary < 0 && turnText.length - spokenChars > 130) {
+      const slice = turnText.slice(spokenChars);
+      const cuts = [slice.lastIndexOf(', '), slice.lastIndexOf('; '), slice.lastIndexOf(' — ')].sort((a, b) => b - a);
+      const cut = cuts.find((c) => c > 60) ?? slice.lastIndexOf(' ');
+      if (cut > 40) boundary = spokenChars + cut + 1;
+    }
+    if (boundary > spokenChars) {
+      enqueueSpeech(turnText.slice(spokenChars, boundary));
+      spokenChars = boundary;
+    }
+  }
+
+  function finishAgentTurn() {
+    const text = turnText.trim();
+    if (spokenChars < turnText.length) enqueueSpeech(turnText.slice(spokenChars));
+    turnText = '';
+    spokenChars = 0;
+    if (text) {
+      if (liveBubble) { liveBubble.textContent = text; liveBubble = null; }
+      else bubble('agent', text);
+      feed.scrollTop = feed.scrollHeight;
+      lastAgentLine = text;
+    } else if (active && !speaking) {
+      if (micBlocked) setStatus('type below');
+      else startListening();
+    }
+  }
+
+  /** A caller turn interrupts Dana; keep whatever was already displayed. */
+  function abortLiveTurn() {
+    if (liveBubble) {
+      const text = turnText.trim();
+      if (text) liveBubble.textContent = text;
+      liveBubble = null;
+      feed.scrollTop = feed.scrollHeight;
+    }
+    turnText = '';
+    spokenChars = 0;
   }
 
   function startListening() {
@@ -203,12 +292,10 @@
   function sendCallerText(text) {
     if (!active || !ws || ws.readyState !== WebSocket.OPEN || !text.trim()) return;
     // A new caller turn interrupts whatever Dana was saying, like a real call.
-    speechSeq += 1;
-    speechSynthesis.cancel();
-    speaking = false;
+    resetSpeech();
+    abortLiveTurn();
     stopListening(true);
     bubble('caller', text);
-    pending = '';
     setStatus('thinking…', 'think');
     ws.send(JSON.stringify({ type: 'prompt', voicePrompt: text, last: true }));
   }
@@ -271,18 +358,26 @@
       try { m = JSON.parse(event.data); } catch { return; }
 
       if (m.type === 'text') {
-        if (m.token) pending += m.token;
-        if (m.last) {
-          const text = pending.trim();
-          pending = '';
-          if (text) { bubble('agent', text); speak(text); }
-          else if (active && !speaking) startListening();
-        }
+        if (m.token) feedAgentToken(m.token);
+        if (m.last) finishAgentTurn();
       }
       if (m.type === 'end') {
         let info = {};
         try { info = JSON.parse(m.handoffData || '{}'); } catch {}
-        if (pending.trim()) { bubble('agent', pending.trim()); pending = ''; }
+        // Flush any partially streamed agent line, then let the TTS queue
+        // finish the last sentence instead of cutting it off.
+        if (liveBubble || turnText.trim()) {
+          const text = turnText.trim();
+          if (spokenChars < turnText.length) enqueueSpeech(turnText.slice(spokenChars));
+          turnText = '';
+          spokenChars = 0;
+          if (text) {
+            if (liveBubble) liveBubble.textContent = text;
+            else bubble('agent', text);
+            lastAgentLine = text;
+          }
+          liveBubble = null;
+        }
         system(
           (info.transferred ? 'handed to on-call manager · ' : 'call ended · ') +
           (info.reason || 'done') +
@@ -303,7 +398,7 @@
   function endCall(stopSpeech = true) {
     active = false;
     stopListening();
-    if (stopSpeech) speechSynthesis.cancel();
+    if (stopSpeech) resetSpeech();
     startBtn.disabled = false;
     hangupBtn.disabled = true;
     sendBtn.disabled = true;
@@ -311,14 +406,14 @@
   }
 
   startBtn.onclick = () => {
-    speechSeq += 1;
-    speechSynthesis.cancel();
+    resetSpeech();
     active = true;
-    speaking = false;
     micBlocked = false;
     hint.textContent = HINT_DEFAULT;
     lastAgentLine = '';
-    pending = '';
+    liveBubble = null;
+    turnText = '';
+    spokenChars = 0;
     feed.innerHTML = '';
     startBtn.disabled = true;
     hangupBtn.disabled = false;

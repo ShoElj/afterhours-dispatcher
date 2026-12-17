@@ -6,7 +6,7 @@ technical walkthrough video. Fill the `<>` placeholders once Render is live.
 > **Status note (keep honest in the submission):** the dispatcher is live at
 > <https://afterhours-kjkx.onrender.com/> (console) and
 > <https://afterhours-kjkx.onrender.com/demo> (browser voice call), running on
-> Render's free tier with Gemini `gemini-2.5-flash` via its OpenAI-compatible
+> Render's free tier with Gemini `gemini-3.5-flash-lite` via its OpenAI-compatible
 > endpoint. The Twilio phone number is not wired yet — Twilio's free trial
 > requires a promo code for Conversation Relay — so the phone path is deployed
 > and signature-validated but not yet dialable. Everything shown in the video
@@ -88,8 +88,11 @@ Two protocol-compatible entry points share one relay state machine:
    turn-taking; the server exchanges streamed text tokens over WebSocket.
 2. **Browser demo** (`/demo`). The page uses the Web Speech API for recognition
    and synthesis and speaks the same WebSocket protocol, opening the call with
-   `customParameters.browserDemo=true`. No telephony account is required to try
-   the dispatcher.
+   `customParameters.browserDemo=true`. Agent tokens stream into the transcript
+   live and complete sentences are queued to TTS as they arrive, so Dana starts
+   speaking before the whole reply is generated; the microphone is muted during
+   speech and echo guard rejects Dana's own voice. Text input on the same page
+   is the fallback. No telephony account is required to try the dispatcher.
 
 **Model layer.** `agent.ts` streams from one of three paths behind the same tool
 loop: OpenAI Responses API (`LLM_PROVIDER=openai`), any OpenAI-compatible Chat
@@ -98,17 +101,20 @@ Completions endpoint including Gemini's free tier
 scripted mock brain when no key is present. The relay keeps one provider-neutral
 transcript of assistant text, `function_call` and `function_call_output` items;
 the Chat Completions adapter converts it to system/user/assistant/tool messages
-at call time. Model fallbacks rotate on 404/429/503.
+at call time. Model fallbacks rotate on 404/429/503. The default Gemini model is
+`gemini-3.5-flash-lite`; thinking is switched off (`thinking_budget: 0`) on
+2.5/3.1 models because the hidden reasoning pass was the biggest latency cost —
+measured turns now start replying in ~1–2s instead of 4–5s+.
 
 **Tools** (`src/tools.ts`) are the only way the model can touch time or money:
 
 | Tool | Job |
 | --- | --- |
 | `find_appointments` | Returns real open windows; emergencies skip the board and route to the on-call tech. |
-| `book_appointment` | Writes the job and consumes the slot atomically; double-booking is refused in a transaction. |
+| `book_appointment` | Writes the job, consumes the slot atomically, and automatically texts the confirmation; double-booking is refused in a transaction. |
 | `get_service_pricing` | Returns published dispatch fee and typical range, never a firm total. |
 | `lookup_my_appointments` | Returning-caller memory by phone number. |
-| `send_confirmation_text` | SMS confirmation (Twilio Messages API, or simulated when unconfigured). |
+| `send_confirmation_text` | Resends the SMS if asked (Twilio Messages API, or simulated when unconfigured). |
 | `transfer_to_oncall` | Ends the session with `handoffData`; `/connect-action` dials the on-call human. |
 
 **Real-time handling** (`src/relay.ts`): barge-in aborts the in-flight model
@@ -168,7 +174,8 @@ For `npm run integration`, start the server with
 | Variable | Value |
 | --- | --- |
 | `GEMINI_API_KEY` | free key from <https://aistudio.google.com/apikey> |
-| `GEMINI_MODEL` | `gemini-2.5-flash` (default) |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` (default; no need to set) |
+| `GEMINI_THINKING_BUDGET` | `0` (default on 2.5/3.1 models) |
 | `PUBLIC_URL` | `https://<service>.onrender.com` |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` | optional, for SMS and calls |
 | `ONCALL_PHONE` | optional, human transfer target |
@@ -193,4 +200,8 @@ Attach a paid disk and change `DB_PATH` if jobs must persist.
   paths are deployed and tested at the protocol level, not yet over PSTN.
 - Browser STT/TTS quality depends on the browser (Chrome/Edge recommended).
 - Free-tier model rate limits may apply; model fallback and the scripted mock
-  brain keep the app usable if a quota is hit.
+  brain keep the app usable if a quota is hit. Latency varies with the free
+  tier: most turns begin replying in ~1–2s, with occasional provider spikes of
+  several seconds.
+- While the browser demo is open in a background tab, timers may throttle; keep
+  the tab in front during a recorded demo.

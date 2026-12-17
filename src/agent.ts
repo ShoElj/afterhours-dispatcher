@@ -43,6 +43,7 @@ export class Agent {
   private modelIndex = 0;
   private readonly models: string[];
   private readonly provider: 'openai' | 'chat' | 'mock';
+  private readonly thinkingBudget: number | null;
 
   constructor(
     private readonly opts: {
@@ -52,9 +53,12 @@ export class Agent {
       model: string;
       fallbackModels: string[];
       mock: boolean;
+      /** Gemini only: thinking budget (0 = off). Null leaves the model default. */
+      thinkingBudget?: number | null;
     },
   ) {
     this.models = [opts.model, ...opts.fallbackModels].filter(Boolean);
+    this.thinkingBudget = opts.thinkingBudget ?? null;
 
     if (opts.mock || opts.provider === 'mock') {
       this.provider = 'mock';
@@ -174,6 +178,7 @@ export class Agent {
     for (let step = 0; step < MAX_TOOL_STEPS; step += 1) {
       if (deps.signal.aborted) return;
 
+      const stepStart = Date.now();
       const stream = await this.createChatStream(conversation, instructions, deps.signal);
       if (!stream) return;
 
@@ -252,6 +257,11 @@ export class Agent {
           arguments: call.arguments || '{}',
         }));
 
+      if (process.env.DEBUG_LLM === '1') {
+        const did = calls.map((call) => call.name).join(',') || (spoken.trim() ? 'text' : 'empty');
+        console.log(`[llm] step ${step + 1} ${Date.now() - stepStart}ms -> ${did}`);
+      }
+
       if (calls.length === 0) return;
       if (await this.runCalls(calls, conversation, deps)) throw new TurnEnded();
     }
@@ -277,10 +287,21 @@ export class Agent {
     for (let attempt = this.modelIndex; attempt < this.models.length; attempt += 1) {
       const model = this.models[attempt]!;
       try {
-        const stream = await this.client!.chat.completions.create(
-          { model, messages: messages as never, tools: tools as never, stream: true },
-          { signal },
-        );
+        // Gemini's OpenAI-compatible endpoint accepts google.thinking_config
+        // through extra_body; 0 skips the hidden reasoning pass (seconds on a
+        // live call). Only sent for Gemini, never for generic compatible APIs.
+        const body = {
+          model,
+          messages: messages as never,
+          tools: tools as never,
+          stream: true,
+          ...(this.opts.provider === 'gemini' &&
+          this.thinkingBudget !== null &&
+          /^gemini-(2\.5|3\.1)-/.test(model)
+            ? { extra_body: { google: { thinking_config: { thinking_budget: this.thinkingBudget } } } }
+            : {}),
+        };
+        const stream = await this.client!.chat.completions.create(body as never, { signal });
         this.modelIndex = attempt;
         return stream as unknown as AsyncIterable<unknown>;
       } catch (error) {

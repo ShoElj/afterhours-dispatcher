@@ -10,6 +10,12 @@ function bool(value: string | undefined, fallback: boolean): boolean {
   return value === '1' || value.toLowerCase() === 'true';
 }
 
+function optionalInt(value: string | undefined): number | null {
+  if (value === undefined || value.trim() === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function trimSlash(value: string): string {
   return value.replace(/\/+$/, '');
 }
@@ -48,6 +54,8 @@ function resolveLlm(): {
   baseURL: string | null;
   model: string;
   fallbackModels: string[];
+  /** Gemini only: 0 disables "thinking" so voice replies start quickly. */
+  thinkingBudget: number | null;
 } {
   const requested = (process.env.LLM_PROVIDER ?? '').toLowerCase().trim();
   const provider = (
@@ -63,14 +71,21 @@ function resolveLlm(): {
         baseURL: null,
         model: process.env.OPENAI_MODEL || 'gpt-5.4-mini',
         fallbackModels: list(process.env.OPENAI_FALLBACK_MODELS, 'gpt-4o-mini,gpt-4.1-mini'),
+        thinkingBudget: null,
       };
     case 'gemini':
       return {
         provider,
         apiKey: geminiKey,
         baseURL: process.env.GEMINI_BASE_URL || GEMINI_BASE_URL,
-        model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-3.1-flash-lite,gemini-3.5-flash-lite'),
+        // Measured on a live call: 3.5-flash-lite answered in ~1–3s per turn
+        // vs 5s+ for 2.5-flash (its hidden thinking pass is the difference).
+        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-3.1-flash-lite,gemini-2.5-flash'),
+        // Latency on a phone call matters more than deep reasoning. Gemini
+        // "thinking" added 4–5s to every turn on 2.5 Flash; budget 0 removes
+        // most of that wait (3.5 Flash Lite rejects the field, so it is omitted).
+        thinkingBudget: optionalInt(process.env.GEMINI_THINKING_BUDGET) ?? 0,
       };
     case 'compatible':
       return {
@@ -79,9 +94,10 @@ function resolveLlm(): {
         baseURL: process.env.LLM_BASE_URL || null,
         model: process.env.LLM_MODEL || '',
         fallbackModels: list(process.env.LLM_FALLBACK_MODELS, ''),
+        thinkingBudget: null,
       };
     default:
-      return { provider: 'mock', apiKey: '', baseURL: null, model: 'mock', fallbackModels: [] };
+      return { provider: 'mock', apiKey: '', baseURL: null, model: 'mock', fallbackModels: [], thinkingBudget: null };
   }
 }
 
