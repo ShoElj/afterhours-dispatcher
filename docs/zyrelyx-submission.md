@@ -6,8 +6,8 @@ technical walkthrough video. Fill the `<>` placeholders once Render is live.
 > **Status note (keep honest in the submission):** the dispatcher is live at
 > <https://afterhours-kjkx.onrender.com/> (console) and
 > <https://afterhours-kjkx.onrender.com/demo> (browser voice call), running on
-> Render's free tier with Gemini `gemini-3.5-flash-lite` via its OpenAI-compatible
-> endpoint. The Twilio phone number is not wired yet — Twilio's free trial
+> Render's free tier with Gemini `gemini-2.5-flash` (hidden thinking disabled)
+> via its OpenAI-compatible endpoint. The Twilio phone number is not wired yet — Twilio's free trial
 > requires a promo code for Conversation Relay — so the phone path is deployed
 > and signature-validated but not yet dialable. Everything shown in the video
 > is real; say so plainly. Render free instances sleep after 15 minutes idle;
@@ -101,10 +101,10 @@ Completions endpoint including Gemini's free tier
 scripted mock brain when no key is present. The relay keeps one provider-neutral
 transcript of assistant text, `function_call` and `function_call_output` items;
 the Chat Completions adapter converts it to system/user/assistant/tool messages
-at call time. Model fallbacks rotate on 404/429/503. The default Gemini model is
-`gemini-3.5-flash-lite`; thinking is switched off (`thinking_budget: 0`) on
-2.5/3.1 models because the hidden reasoning pass was the biggest latency cost —
-measured turns now start replying in ~1–2s instead of 4–5s+.
+at call time. Model fallbacks rotate on 404/429/503 (2.5 Flash → 3.5 Flash Lite
+→ 3.1 Flash Lite). The default Gemini model is `gemini-2.5-flash` with its
+hidden thinking pass switched off (`thinking_budget: 0`) because that pass was
+the biggest latency cost — measured steps now reply in ~1–2s instead of 4–5s+.
 
 **Tools** (`src/tools.ts`) are the only way the model can touch time or money:
 
@@ -174,8 +174,8 @@ For `npm run integration`, start the server with
 | Variable | Value |
 | --- | --- |
 | `GEMINI_API_KEY` | free key from <https://aistudio.google.com/apikey> |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` (default; no need to set) |
-| `GEMINI_THINKING_BUDGET` | `0` (default on 2.5/3.1 models) |
+| `GEMINI_MODEL` | `gemini-2.5-flash` (default; no need to set) |
+| `GEMINI_THINKING_BUDGET` | `0` (default; skips the hidden thinking pass) |
 | `PUBLIC_URL` | `https://<service>.onrender.com` |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` | optional, for SMS and calls |
 | `ONCALL_PHONE` | optional, human transfer target |

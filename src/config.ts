@@ -78,13 +78,13 @@ function resolveLlm(): {
         provider,
         apiKey: geminiKey,
         baseURL: process.env.GEMINI_BASE_URL || GEMINI_BASE_URL,
-        // Measured on a live call: 3.5-flash-lite answered in ~1–3s per turn
-        // vs 5s+ for 2.5-flash (its hidden thinking pass is the difference).
-        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-3.1-flash-lite,gemini-2.5-flash'),
-        // Latency on a phone call matters more than deep reasoning. Gemini
-        // "thinking" added 4–5s to every turn on 2.5 Flash; budget 0 removes
-        // most of that wait (3.5 Flash Lite rejects the field, so it is omitted).
+        // 2.5 Flash gave the best wording in live call tests; with its hidden
+        // thinking pass disabled below (budget 0) each step replies in ~1s
+        // instead of 5s+. Flash Lite models take over if it is rate-limited.
+        model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+        fallbackModels: list(process.env.GEMINI_FALLBACK_MODELS, 'gemini-3.5-flash-lite,gemini-3.1-flash-lite'),
+        // "Thinking" added 4–5s to every 2.5 Flash turn; budget 0 removes that
+        // wait. 3.5 Flash Lite rejects the field, so it is omitted there.
         thinkingBudget: optionalInt(process.env.GEMINI_THINKING_BUDGET) ?? 0,
       };
     case 'compatible':
