@@ -3,7 +3,17 @@ import { EventEmitter } from 'node:events';
 export type DispatcherEvent =
   | { kind: 'call.started'; callSid: string; from: string; at: string }
   | { kind: 'call.ended'; callSid: string; outcome: string; at: string }
-  | { kind: 'turn'; callSid: string; role: 'caller' | 'agent'; text: string; at: string }
+  | {
+      kind: 'turn';
+      callSid: string;
+      role: 'caller' | 'agent';
+      text: string;
+      at: string;
+      /** Time from turn start to first streamed token (agent turns only). */
+      firstTokenMs?: number;
+      /** Time from turn start until the final token was sent. */
+      totalMs?: number;
+    }
   | { kind: 'tool'; callSid: string; name: string; detail: string; at: string }
   | { kind: 'job.booked'; callSid: string; jobId: string; summary: string; at: string };
 

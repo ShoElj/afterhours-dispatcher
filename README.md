@@ -25,7 +25,7 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
 
 1. **Triages urgency** from natural speech: emergency (burst, flooding, sparking, no heat below freezing) vs urgent vs routine.
 2. **Applies safety rules first.** A gas smell gets "leave the building and call 911" before anything else. It never talks a caller through mains wiring or a gas line.
-3. **Quotes real money.** Dispatch fee and typical repair range come from a tool call, never from the model's imagination.
+3. **Quotes real money.** Dispatch fee and typical repair range come from a tool call, never from the model's imagination — and every booking close states the dispatch fee if the caller has not heard it yet.
 4. **Books against a real dispatch board.** It can only offer windows that `find_appointments` returned, and a window is marked taken the moment it is booked — two callers cannot get the same slot.
 5. **Texts the confirmation** with job id, technician and window.
 6. **Escalates to a human** when it should: angry caller, billing dispute, life safety. Twilio transfers the live call to the on-call manager, with a JSON summary of what happened.
@@ -91,11 +91,12 @@ With no LLM key, the server runs a **scripted mock brain** — same WebSocket pr
 npm run simulate                 # scripted 4-turn emergency call
 npm run simulate "my breaker keeps tripping"
 npm run selftest                 # dispatch-board + transcript checks, no network
+npm run test                     # typecheck + browser-demo page state-machine checks
 ```
 
-Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working.
+Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working. `npm run browser:integration` (same running mock server) drives the `/demo` WebSocket protocol: greeting, turn tokens, the scripted booking close with its dispatch-fee disclosure, prompt-abort barge-in, push-to-talk interrupt, and the oversized-frame guard.
 
-Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses continuous browser speech recognition with a live interim transcript, streams each sentence to audio as it arrives (so Dana starts talking before the whole reply is finished), and speaks the same WebSocket protocol as Twilio. Hold **Space** or the **Hold to talk** button to interrupt her at any point and release to send; headphones give the cleanest microphone pickup, and the typed box works as a fallback when the mic is blocked.
+Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Each agent bubble also shows how long its first word took and how long the full reply took. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses continuous browser speech recognition with a live interim transcript, streams each sentence to audio as it arrives (so Dana starts talking before the whole reply is finished), and speaks the same WebSocket protocol as Twilio. Hold **Space** or the **Hold to talk** button to interrupt her at any point and release to send; headphones give the cleanest microphone pickup, and the typed box works as a fallback when the mic is blocked. The **Try a caller** chips send a whole caller line with one click, and the status bar shows the voice selected for speech synthesis.
 
 ## Wiring it to a phone number
 
@@ -142,6 +143,7 @@ An endpoint that places calls for anyone is a toll-fraud magnet, so:
 - `/api/call-me` is allowlist-only (`DEMO_ALLOWED_NUMBERS`), rate-limited to five calls per hour, and disabled entirely when no allowlist is set.
 - Twilio request signatures are validated on `/twiml`; WebSocket sessions are checked too, with `STRICT_WS_AUTH=1` to reject instead of warn.
 - Agent turns are capped at four tool steps, and a call with no caller speech gets one nudge and then a clean hangup rather than an open line.
+- The public `/ws` endpoint is bounded for the open browser demo: 16 KB maximum frames, 80 concurrent sockets, 24 new connections per minute per IP, 120 messages per 10 seconds per socket, 40 caller turns per call, and 15 minutes maximum call duration. Prompts are capped at 2,000 characters server-side.
 
 ## Repo layout
 
@@ -159,9 +161,11 @@ public/
   dashboard.html  ops console, no build step
   demo.html       browser call demo using Web Speech API, no Twilio needed
 scripts/
-  simulate.ts     speaks the relay protocol at a local server
-  selftest.ts     dispatch-board checks
-  integration.ts  barge-in and session-recovery checks over a real socket
+  simulate.ts              speaks the relay protocol at a local server
+  selftest.ts              dispatch-board checks
+  integration.ts           barge-in and session-recovery checks over a real socket
+  demo-page-selftest.mjs   VM checks for the browser demo page state machine
+  browser-integration.mjs  browser-relay protocol, fee disclosure and frame-limit checks
 docs/
   demo-script.md  shot list for the under-3-minute video
   submission.md   Devpost copy, judge instructions, first-call checklist

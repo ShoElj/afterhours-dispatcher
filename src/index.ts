@@ -18,7 +18,7 @@ const demoPath = join(here, '..', 'public', 'demo.html');
 
 const app = Fastify({ logger: false, trustProxy: true });
 await app.register(formbody);
-await app.register(websocket);
+await app.register(websocket, { options: { maxPayload: 16 * 1024 } });
 
 /* ------------------------------------------------------------------ *
  * TwiML
@@ -134,11 +134,52 @@ app.all('/connect-action', async (request, reply) => {
 });
 
 /* ------------------------------------------------------------------ *
- * WebSocket: Conversation Relay
+ * WebSocket: Conversation Relay + browser demo
  * ------------------------------------------------------------------ */
+
+const WS_MAX_FRAME_BYTES = 16 * 1024;
+const WS_MAX_SOCKETS = 80;
+const WS_MAX_CONNECTS_PER_IP = 24;
+const WS_CONNECT_WINDOW_MS = 60_000;
+const WS_MAX_MESSAGES = 120;
+const WS_MESSAGE_WINDOW_MS = 10_000;
+
+const wsConnectsByIp = new Map<string, number[]>();
+let activeSockets = 0;
+
+function allowWsConnect(ip: string): boolean {
+  const now = Date.now();
+  const recent = (wsConnectsByIp.get(ip) ?? []).filter((at) => now - at < WS_CONNECT_WINDOW_MS);
+  if (recent.length >= WS_MAX_CONNECTS_PER_IP) {
+    wsConnectsByIp.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  wsConnectsByIp.set(ip, recent);
+  // Bound memory if someone sprays random addresses through a proxy.
+  if (wsConnectsByIp.size > 2000) {
+    for (const [key, times] of wsConnectsByIp) {
+      if (times.length === 0 || now - times[times.length - 1]! >= WS_CONNECT_WINDOW_MS) {
+        wsConnectsByIp.delete(key);
+      }
+    }
+  }
+  return true;
+}
 
 app.register(async (instance) => {
   instance.get('/ws', { websocket: true }, (socket, request) => {
+    if (activeSockets >= WS_MAX_SOCKETS) {
+      console.warn('[ws] connection rejected: server busy');
+      socket.close(1013, 'busy');
+      return;
+    }
+    if (!allowWsConnect(request.ip || 'unknown')) {
+      console.warn('[ws] connection rejected: rate limit');
+      socket.close(1013, 'rate limited');
+      return;
+    }
+
     const signature = request.headers['x-twilio-signature'];
     const wsUrlForCheck = `${config.publicUrl.replace(/^http/, 'ws')}${request.url}`;
     const ok = signatureValid(
@@ -155,10 +196,36 @@ app.register(async (instance) => {
       }
     }
 
+    activeSockets += 1;
+    let released = false;
+    let msgWindowStart = Date.now();
+    let msgCount = 0;
+
     socket.on('message', (data: Buffer) => {
-      handleRelayMessage(socket, data.toString());
+      const raw = data.toString();
+      if (Buffer.byteLength(raw, 'utf8') > WS_MAX_FRAME_BYTES) {
+        socket.close(1009, 'message too large');
+        return;
+      }
+      const now = Date.now();
+      if (now - msgWindowStart > WS_MESSAGE_WINDOW_MS) {
+        msgWindowStart = now;
+        msgCount = 0;
+      }
+      msgCount += 1;
+      if (msgCount > WS_MAX_MESSAGES) {
+        socket.close(1008, 'message rate limit');
+        return;
+      }
+      handleRelayMessage(socket, raw);
     });
-    socket.on('close', () => handleRelayClose(socket));
+    socket.on('close', () => {
+      if (!released) {
+        released = true;
+        activeSockets -= 1;
+      }
+      handleRelayClose(socket);
+    });
     socket.on('error', (error: Error) => console.error('[ws] socket error', error.message));
   });
 });

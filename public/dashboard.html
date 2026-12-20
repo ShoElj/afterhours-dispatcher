@@ -69,6 +69,10 @@
   .turn { max-width: 92%; padding: 9px 12px; border-radius: 12px; font-size: 14px; }
   .turn.caller { align-self: flex-start; background: #1b2534; border: 1px solid #24334a; }
   .turn.agent { align-self: flex-end; background: rgba(53,211,154,.1); border: 1px solid rgba(53,211,154,.28); }
+  .latency {
+    display: block; margin-top: 4px; color: var(--muted); font-size: 11px;
+    font-variant-numeric: tabular-nums; letter-spacing: .1px;
+  }
   .tool {
     align-self: center; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
     color: var(--blue); background: rgba(90,166,239,.08); border: 1px dashed rgba(90,166,239,.3);
@@ -137,10 +141,19 @@
   const dot = document.getElementById('dot');
   const money = (n) => '$' + Number(n || 0).toLocaleString();
 
-  function addTurn(role, text) {
+  function addTurn(role, text, meta) {
     const el = document.createElement('div');
     el.className = 'turn ' + role;
     el.textContent = text;
+    if (role === 'agent' && meta && (typeof meta.totalMs === 'number' || typeof meta.firstTokenMs === 'number')) {
+      const badge = document.createElement('span');
+      badge.className = 'latency';
+      const parts = [];
+      if (typeof meta.firstTokenMs === 'number') parts.push('first word ' + (meta.firstTokenMs / 1000).toFixed(1) + 's');
+      if (typeof meta.totalMs === 'number') parts.push('reply ' + (meta.totalMs / 1000).toFixed(2) + 's');
+      badge.textContent = parts.join(' · ');
+      el.appendChild(badge);
+    }
     feed.appendChild(el);
     feed.scrollTop = feed.scrollHeight;
     while (feed.children.length > 120) feed.removeChild(feed.firstChild);
@@ -220,7 +233,7 @@
           addSys('call from ' + (e.from || 'unknown') + ' · ' + (e.callSid || '').slice(0, 10));
           break;
         case 'turn':
-          addTurn(e.role === 'caller' ? 'caller' : 'agent', e.text);
+          addTurn(e.role === 'caller' ? 'caller' : 'agent', e.text, e);
           break;
         case 'tool':
           addTool(e.detail, e.name === 'transfer_to_oncall' ? 'handoff' : '');

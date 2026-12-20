@@ -26,10 +26,14 @@
     display: flex; align-items: center; gap: 9px; padding: 13px 18px;
     border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted);
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.live { background: var(--accent); box-shadow: 0 0 0 3px rgba(53,211,154,.16); }
   .dot.speak { background: #5aa6ef; box-shadow: 0 0 0 3px rgba(90,166,239,.16); }
   .dot.think { background: #f0b429; box-shadow: 0 0 0 3px rgba(240,180,41,.16); }
+  .voice {
+    margin-left: auto; min-width: 0; max-width: 48%; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted);
+  }
   .feed { height: 400px; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
   .feed:empty::before {
     content: "Press Start call and allow the microphone. Speak when the line is open — or hold Space to talk.";
@@ -49,6 +53,7 @@
   button.primary { background: linear-gradient(160deg, var(--accent), #1b8f68); color: #04231a; border: 0; flex: 1; }
   button.danger { color: var(--red); border-color: rgba(239,90,90,.4); background: rgba(239,90,90,.08); }
   button:disabled { opacity: .45; cursor: not-allowed; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #ptt {
     width: 100%; border-color: rgba(53,211,154,.35); background: rgba(53,211,154,.08);
     touch-action: none; user-select: none; -webkit-user-select: none;
@@ -59,8 +64,14 @@
     border: 1px solid var(--line); border-radius: 11px; padding: 11px 13px; outline: none;
   }
   input:focus { border-color: #2f4360; }
+  .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .chips-label { color: var(--muted); font-size: 12px; margin-right: 2px; }
+  button.chip {
+    padding: 6px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: #151f2c; color: var(--text); white-space: nowrap;
+  }
   .hint { color: var(--muted); font-size: 12px; text-align: center; line-height: 1.45; }
-  @media (max-width: 560px) { .feed { height: 46vh; } }
+  @media (max-width: 560px) { .feed { height: 44vh; } .voice { max-width: 44%; } }
 </style>
 </head>
 <body>
@@ -68,19 +79,30 @@
 <div class="sub">Browser call demo · speaks over WebSocket to the same relay phone calls use</div>
 
 <div class="phone">
-  <div class="status"><span class="dot" id="dot"></span><span id="status">idle</span></div>
-  <div class="feed" id="feed"></div>
+  <div class="status">
+    <span class="dot" id="dot" aria-hidden="true"></span>
+    <span id="status" role="status" aria-live="polite">idle</span>
+    <span class="voice" id="voice" title="Browser speech-synthesis voice">voice: loading…</span>
+  </div>
+  <div class="feed" id="feed" role="log" aria-label="Call transcript"></div>
   <div class="controls">
     <div class="row">
       <button class="primary" id="start">Start call</button>
       <button class="danger" id="hangup" disabled>Hang up</button>
     </div>
     <button id="ptt" disabled aria-pressed="false" title="Hold while you speak; release to send. Spacebar works too.">Hold to talk — or hold Space</button>
+    <div class="chips" id="chips" role="group" aria-label="Example caller lines">
+      <span class="chips-label">Try a caller:</span>
+      <button type="button" class="chip" data-say="Water is pouring out from under my kitchen sink right now!" title="Water is pouring out from under my kitchen sink right now!" disabled>Burst pipe</button>
+      <button type="button" class="chip" data-say="My AC stopped cooling. I'd like to book a tune-up." title="My AC stopped cooling. I'd like to book a tune-up." disabled>AC tune-up</button>
+      <button type="button" class="chip" data-say="My breaker keeps tripping and I need an electrician." title="My breaker keeps tripping and I need an electrician." disabled>Tripping breaker</button>
+      <button type="button" class="chip" data-say="I need to speak to a manager about my bill." title="I need to speak to a manager about my bill." disabled>Billing manager</button>
+    </div>
     <div class="row">
-      <input id="typed" placeholder="No mic? Type what the caller says…" autocomplete="off" />
+      <input id="typed" placeholder="No mic? Type what the caller says…" aria-label="Caller message" enterkeyhint="send" maxlength="800" autocomplete="off" />
       <button id="send" disabled>Send</button>
     </div>
-    <div class="hint" id="hint">Speak when the line is open, or hold Space / Hold to talk to interrupt. Use headphones for the cleanest mic pickup; typing works too.</div>
+    <div class="hint" id="hint">Speak when the line is open, or hold Space / Hold to talk to interrupt. Headphones give the cleanest mic; pick an example above or type your own.</div>
   </div>
 </div>
 
@@ -95,8 +117,10 @@
   const typed = document.getElementById('typed');
   const hint = document.getElementById('hint');
   const pttBtn = document.getElementById('ptt');
+  const voiceEl = document.getElementById('voice');
+  const chipBtns = Array.from(document.querySelectorAll('.chip'));
 
-  const HINT_DEFAULT = 'Speak when the line is open, or hold Space / Hold to talk to interrupt. Use headphones for the cleanest mic pickup; typing works too.';
+  const HINT_DEFAULT = 'Speak when the line is open, or hold Space / Hold to talk to interrupt. Headphones give the cleanest mic; pick an example above or type your own.';
   const PTT_LABEL = 'Hold to talk — or hold Space';
   const PTT_ACTIVE_LABEL = 'Listening… release to send';
   // Speech engines are tuned for different accents; try the local English first
@@ -154,6 +178,12 @@
     const voices = speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'));
     const preferred = ['Google US English', 'Samantha', 'Aria', 'Jenny', 'Natural', 'Zira'];
     voice = preferred.map((p) => voices.find((v) => v.name.includes(p))).find(Boolean) || voices[0] || null;
+    if (voiceEl) {
+      voiceEl.textContent = voice ? 'voice: ' + voice.name : 'voice: browser default';
+      voiceEl.title = voice
+        ? `Speech voice: ${voice.name} (${voice.lang})`
+        : 'Browser default speech voice';
+    }
   }
   speechSynthesis.onvoiceschanged = pickVoice;
   pickVoice();
@@ -617,6 +647,21 @@
     speaking = false;
   }
 
+  /** Unlock speech synthesis inside the Start-click gesture so the greeting
+   *  starts the moment it arrives instead of waiting on voice discovery. */
+  let speechWarmed = false;
+  function warmUpSpeech() {
+    if (speechWarmed) return;
+    speechWarmed = true;
+    try {
+      const u = new SpeechSynthesisUtterance('.');
+      u.volume = 0;
+      u.rate = 2;
+      if (voice) u.voice = voice;
+      speechSynthesis.speak(u);
+    } catch {}
+  }
+
   /** Queue a chunk for speech; split into sentences so pauses sound natural. */
   function enqueueSpeech(text) {
     const clean = collapse(text);
@@ -936,11 +981,14 @@
     startBtn.disabled = false;
     hangupBtn.disabled = true;
     sendBtn.disabled = true;
+    setChipsEnabled(false);
     setStatus('ended');
   }
 
   startBtn.onclick = () => {
     resetSpeech();
+    pickVoice();
+    warmUpSpeech();
     stopRecognition(true);
     clearListenTimer();
     clearRestartTimer();
@@ -970,6 +1018,7 @@
     startBtn.disabled = true;
     hangupBtn.disabled = false;
     sendBtn.disabled = false;
+    setChipsEnabled(true);
     setStatus('connecting…');
     setupRecognition();
     connect();
@@ -992,6 +1041,16 @@
   }
   sendBtn.onclick = submitTyped;
   typed.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitTyped(); });
+
+  function setChipsEnabled(enabled) {
+    for (const chip of chipBtns) chip.disabled = !enabled;
+  }
+  for (const chip of chipBtns) {
+    chip.addEventListener('click', () => {
+      if (!active) return;
+      submitCallerText(chip.getAttribute('data-say') || '');
+    });
+  }
 
   // ---------------------------------------------------------------------
   // Push-to-talk bindings: button/pointer and Spacebar (when not typing)

@@ -16,6 +16,9 @@
     "simulate": "tsx scripts/simulate.ts",
     "selftest": "tsx scripts/selftest.ts",
     "integration": "tsx scripts/integration.ts",
+    "browser:integration": "node scripts/browser-integration.mjs",
+    "demo:selftest": "node scripts/demo-page-selftest.mjs",
+    "test": "npm run typecheck && npm run demo:selftest",
     "reset": "tsx scripts/reset.ts"
   },
   "dependencies": {

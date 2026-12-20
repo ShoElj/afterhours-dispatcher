@@ -55,12 +55,66 @@ type Session = {
   turnSeq: number;
   /** True for the /demo page: there is no PSTN leg and no human to dial. */
   browserDemo: boolean;
+  /** Hard stop for runaway calls (abuse / cost control). */
+  hardTimer: NodeJS.Timeout | null;
 };
 
 const sessions = new Map<string, Session>();
 
+const MAX_CALL_MS = 15 * 60_000;
+const MAX_TURNS = 40;
+const MAX_PROMPT_CHARS = 2000;
+
 /** A spoken promise to hand off must be backed by a real handoff. */
 const TRANSFER_PROMISE = /\b(?:connecting you|transferring you|handing you (?:to|over to)|putting you through)\b/i;
+
+const ONES = [
+  'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+  'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen',
+  'seventeen', 'eighteen', 'nineteen',
+];
+const TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+
+/** Spoken number for fees like 89 / 95 / 99 (also handles a few larger values). */
+function integerWords(value: number): string {
+  const n = Math.max(0, Math.round(value));
+  if (n < 20) return ONES[n] ?? String(n);
+  if (n < 100) {
+    const tens = Math.floor(n / 10);
+    const ones = n % 10;
+    return TENS[tens] + (ones ? `-${ONES[ones]}` : '');
+  }
+  if (n < 1000) {
+    const hundreds = Math.floor(n / 100);
+    const rest = n % 100;
+    return `${ONES[hundreds]} hundred${rest ? ` ${integerWords(rest)}` : ''}`;
+  }
+  const thousands = Math.floor(n / 1000);
+  const rest = n % 1000;
+  return `${integerWords(thousands)} thousand${rest ? ` ${integerWords(rest)}` : ''}`;
+}
+
+function dollarWords(amount: number): string {
+  const whole = Math.max(0, Math.round(amount));
+  return `${integerWords(whole)} dollar${whole === 1 ? '' : 's'}`;
+}
+
+/** Has the caller already heard this exact dispatch fee in the conversation? */
+function feeWasMentioned(session: Session, fee: number): boolean {
+  const amount = Math.round(fee);
+  const words = integerWords(amount).replace(/-/g, '[-\\s]?');
+  const pattern = new RegExp(
+    `(?:\\$\\s*${amount}\\b|\\b${amount}\\s*(?:dollars?|usd|bucks)\\b|\\b${words}\\s*(?:dollars?|usd|bucks)\\b)`,
+    'i',
+  );
+  const spoken = [
+    ...session.conversation
+      .filter((item) => item.role === 'assistant')
+      .map((item) => String(item.content ?? '')),
+    session.assistantText,
+  ].join(' ');
+  return pattern.test(spoken);
+}
 
 function nowShiftedIso(): { now: Date } {
   return { now: new Date() };
@@ -102,6 +156,8 @@ function bookingCloseLine(job: {
   technician?: string;
   when?: string;
   confirmation_text_sent?: boolean;
+  dispatch_fee_usd?: number;
+  fee_already_quoted?: boolean;
 }): string {
   const tech = job.technician || 'your technician';
   const when = String(job.when ?? 'soon')
@@ -113,7 +169,13 @@ function bookingCloseLine(job: {
   const textSent = job.confirmation_text_sent
     ? ", and I've just texted your confirmation."
     : ". I couldn't send the confirmation text, so keep that job number handy.";
-  return `You're booked — job ${job.job_id}. ${eta}${textSent} Thanks for calling.`;
+  // Disclose the dispatch fee before the booking confirmation if the model
+  // never got around to saying it on its own. Never hide the fee in a close.
+  const fee =
+    !job.fee_already_quoted && typeof job.dispatch_fee_usd === 'number'
+      ? ` The dispatch fee is ${dollarWords(job.dispatch_fee_usd)}.`
+      : '';
+  return `You're booked — job ${job.job_id}.${fee} ${eta}${textSent} Thanks for calling.`;
 }
 
 function clearSilence(session: Session): void {
@@ -155,10 +217,39 @@ function scheduleSilenceCheck(session: Session, delayMs: number = silenceDelay(s
   }, delayMs);
 }
 
+/** Polite hard-stop used by the max-turn and max-duration guards. */
+function wrapUpSession(session: Session, reason: string, line: string, turnToken?: string): void {
+  if (session.ended) return;
+  clearSilence(session);
+  session.abort?.abort();
+  session.abort = null;
+  const turnId = ++session.turnSeq;
+  sendText(session.ws, line, true, browserTurn(session, turnId), browserToken(session, turnToken));
+  session.conversation.push({ role: 'assistant', content: line });
+  session.assistantText = '';
+  store.addTurn(session.callSid, 'agent', line);
+  publish({
+    kind: 'turn',
+    callSid: session.callSid,
+    role: 'agent',
+    text: line,
+    at: new Date().toISOString(),
+  });
+  // Give TTS time to read the closing line before the end frame.
+  setTimeout(
+    () => endSession(session, reason),
+    session.browserDemo ? 6000 : 1200,
+  );
+}
+
 function endSession(session: Session, reason: string): void {
   if (session.ended) return;
   session.ended = true;
   clearSilence(session);
+  if (session.hardTimer) {
+    clearTimeout(session.hardTimer);
+    session.hardTimer = null;
+  }
   session.abort?.abort();
   store.endCall(session.callSid, session.transfer ? 'transferred' : reason);
   publish({
@@ -181,7 +272,7 @@ function endSession(session: Session, reason: string): void {
 }
 
 function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean): Session {
-  const callSid = String(message.callSid ?? `unknown-${Date.now()}`);
+  const callSid = String(message.callSid ?? `unknown-${Date.now()}`).slice(0, 80);
   const existing = sessions.get(callSid);
 
   if (existing && isReconnect) {
@@ -194,7 +285,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     return existing;
   }
 
-  const from = String(message.from ?? '');
+  const from = String(message.from ?? '').slice(0, 32);
   const context = buildCallContext({
     fromNumber: from,
     existingJobs: store
@@ -223,9 +314,19 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     turnCount: 0,
     turnSeq: 0,
     browserDemo: message.customParameters?.browserDemo === 'true',
+    hardTimer: null,
   };
 
   sessions.set(callSid, session);
+  // No single demo call should be able to run up an unbounded model bill.
+  session.hardTimer = setTimeout(() => {
+    wrapUpSession(
+      session,
+      'max_duration',
+      "We've been on the line a while, so I'm going to wrap up here. Please call back if you still need help.",
+    );
+  }, MAX_CALL_MS);
+  session.hardTimer.unref?.();
   store.startCall(callSid, from);
   publish({ kind: 'call.started', callSid, from, at: new Date().toISOString() });
   console.log(`[relay] call ${callSid} from ${from || 'unknown'}`);
@@ -245,6 +346,8 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
   const turnId = ++session.turnSeq;
   const tok = browserToken(session, turnToken);
   let bookingClose: string | null = null;
+  const turnStartedAt = Date.now();
+  let firstTokenAt: number | null = null;
 
   if (callerText.trim()) {
     session.conversation.push({ role: 'user', content: callerText });
@@ -258,6 +361,16 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     });
   }
 
+  if (session.turnCount >= MAX_TURNS) {
+    wrapUpSession(
+      session,
+      'max_turns',
+      "We've covered a lot, so I'm going to wrap this up here. If you still need help, please call back. Thanks for calling.",
+      turnToken,
+    );
+    return;
+  }
+
   const ctx: ToolContext = {
     callSid: session.callSid,
     fromNumber: session.from,
@@ -269,6 +382,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
       signal: abort.signal,
       onToken: (token) => {
         if (abort.signal.aborted) return;
+        if (firstTokenAt === null) firstTokenAt = Date.now();
         session.assistantText += token;
         sendText(session.ws, token, false, browserTurn(session, turnId), tok);
       },
@@ -292,6 +406,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
             technician?: string;
             when?: string;
             confirmation_text_sent?: boolean;
+            dispatch_fee_usd?: number;
           };
           if (output.booked && output.job_id) {
             publish({
@@ -309,6 +424,11 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
               technician: output.technician,
               when: output.when,
               confirmation_text_sent: output.confirmation_text_sent,
+              dispatch_fee_usd: output.dispatch_fee_usd,
+              fee_already_quoted:
+                typeof output.dispatch_fee_usd === 'number'
+                  ? feeWasMentioned(session, output.dispatch_fee_usd)
+                  : true,
             });
             return { output: result.output, stop: true };
           }
@@ -326,6 +446,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     if (!(error instanceof TurnEnded)) {
       console.error('[relay] turn failed', error);
       const line = 'Sorry, I hit a snag on my end. Could you say that once more?';
+      if (firstTokenAt === null) firstTokenAt = Date.now();
       session.assistantText += line;
       sendText(session.ws, line, false, browserTurn(session, turnId), tok);
     }
@@ -342,6 +463,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     const prefix = session.assistantText && !/\s$/.test(session.assistantText) ? ' ' : '';
     session.assistantText += prefix + bookingClose;
     session.conversation.push({ role: 'assistant', content: bookingClose });
+    if (firstTokenAt === null) firstTokenAt = Date.now();
     sendText(session.ws, prefix + bookingClose, false, browserTurn(session, turnId), tok);
   }
 
@@ -349,6 +471,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
 
   const heard = session.assistantText.trim();
   if (heard) {
+    const totalMs = Date.now() - turnStartedAt;
     store.addTurn(session.callSid, 'agent', heard);
     publish({
       kind: 'turn',
@@ -356,6 +479,8 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
       role: 'agent',
       text: heard,
       at: new Date().toISOString(),
+      ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - turnStartedAt } : {}),
+      totalMs,
     });
   }
   session.assistantText = '';
@@ -474,7 +599,7 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
       if (message.last !== true) return; // partial transcripts are ignored
       const session = sessions.get(String(message.callSid ?? '')) ?? findSessionBySocket(ws);
       if (!session) return;
-      const text = String(message.voicePrompt ?? '').trim();
+      const text = String(message.voicePrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS);
       if (!text) return;
       // The browser page can drop stale tokens itself, so a new caller turn
       // aborts any reply still streaming right now instead of waiting for its
@@ -534,6 +659,10 @@ export function handleRelayClose(ws: WebSocket): void {
   const session = findSessionBySocket(ws);
   if (!session) return;
   clearSilence(session);
+  if (session.hardTimer) {
+    clearTimeout(session.hardTimer);
+    session.hardTimer = null;
+  }
   session.abort?.abort();
 
   if (!session.ended) {
@@ -541,6 +670,8 @@ export function handleRelayClose(ws: WebSocket): void {
     store.endCall(session.callSid, outcome);
     publish({ kind: 'call.ended', callSid: session.callSid, outcome, at: new Date().toISOString() });
   }
+  // Any delayed endSession timer for this session is now a no-op.
+  session.ended = true;
 
   sessions.delete(session.callSid);
   console.log(`[relay] call ${session.callSid} closed`);
