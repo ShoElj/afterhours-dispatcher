@@ -438,6 +438,8 @@ export class Agent {
       });
       conversation.push({ type: 'function_call', call_id: 'mock-2', name: 'book_appointment', arguments: '{}' });
       conversation.push({ type: 'function_call_output', call_id: 'mock-2', output: JSON.stringify(result.output) });
+      // The relay closes a successful booking itself with a fixed confirmation.
+      if (result.stop) return;
       const booked = result.output as any;
       await say(booked?.booked ? `You're booked, job ${booked.job_id}. ${booked.technician} is on the way.` : 'That did not go through.');
       return;

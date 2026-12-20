@@ -26,6 +26,8 @@ type RelayMessage = {
   utteranceUntilInterrupt?: string;
   digit?: string;
   callSid?: string;
+  /** Browser-only opaque id echoed on every text frame of this caller turn. */
+  turnToken?: string;
   from?: string;
   to?: string;
   connectionType?: 'initial' | 'reconnect';
@@ -48,6 +50,9 @@ type Session = {
   bookedJobId: string | null;
   transfer: { reason: string; summary: string } | null;
   turnCount: number;
+  /** Monotonic per-call id stamped on browser-demo text frames. The page uses
+   *  it to drop tail tokens from a reply the caller just interrupted. */
+  turnSeq: number;
   /** True for the /demo page: there is no PSTN leg and no human to dial. */
   browserDemo: boolean;
 };
@@ -66,8 +71,49 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   ws.send(JSON.stringify(payload));
 }
 
-function sendText(ws: WebSocket, token: string, last: boolean): void {
-  sendJson(ws, { type: 'text', token, last });
+function sendText(
+  ws: WebSocket,
+  token: string,
+  last: boolean,
+  turnId?: number,
+  turnToken?: string,
+): void {
+  sendJson(ws, {
+    type: 'text',
+    token,
+    last,
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(turnToken !== undefined ? { turnToken } : {}),
+  });
+}
+
+function browserTurn(session: Session, turnId: number): number | undefined {
+  return session.browserDemo ? turnId : undefined;
+}
+
+function browserToken(session: Session, turnToken?: string): string | undefined {
+  return session.browserDemo && turnToken ? turnToken : undefined;
+}
+
+/** Spoken confirmation after a successful booking. Delivered directly instead
+ *  of a second model round trip, which shaves 1-2s off the closing turn. */
+function bookingCloseLine(job: {
+  job_id: string;
+  technician?: string;
+  when?: string;
+  confirmation_text_sent?: boolean;
+}): string {
+  const tech = job.technician || 'your technician';
+  const when = String(job.when ?? 'soon')
+    .replace(/^within the next ninety minutes, today$/i, 'within the next ninety minutes')
+    .replace(/,\s*today$/i, ' today');
+  const eta = /^within/i.test(when)
+    ? `${tech} is on the way ${when}`
+    : `${tech} will be there ${when}`;
+  const textSent = job.confirmation_text_sent
+    ? ", and I've just texted your confirmation."
+    : ". I couldn't send the confirmation text, so keep that job number handy.";
+  return `You're booked — job ${job.job_id}. ${eta}${textSent} Thanks for calling.`;
 }
 
 function clearSilence(session: Session): void {
@@ -77,10 +123,11 @@ function clearSilence(session: Session): void {
   }
 }
 
-/** Browser demo callers are reading and typing rather than holding a phone to
- *  their ear, so give them much longer than a real caller before nudging. */
+/** Browser demo callers are reading, typing, or explaining the demo to a room
+ *  rather than holding a phone to their ear, so give them much longer than a
+ *  real caller before nudging. */
 function silenceDelay(session: Session): number {
-  return session.browserDemo ? Math.max(config.silencePromptMs, 30_000) : config.silencePromptMs;
+  return session.browserDemo ? Math.max(config.silencePromptMs, 60_000) : config.silencePromptMs;
 }
 
 /** Dead air is the most common voice-agent failure. Prompt once, then hang up
@@ -95,7 +142,9 @@ function scheduleSilenceCheck(session: Session, delayMs: number = silenceDelay(s
     if (session.nudges === 0) {
       session.nudges = 1;
       const line = 'Are you still there?';
-      sendText(session.ws, line, true);
+      const turnId = ++session.turnSeq;
+      sendText(session.ws, line, true, browserTurn(session, turnId));
+      session.conversation.push({ role: 'assistant', content: line });
       store.addTurn(session.callSid, 'agent', line);
       publish({ kind: 'turn', callSid: session.callSid, role: 'agent', text: line, at: new Date().toISOString() });
       scheduleSilenceCheck(session, delayMs);
@@ -172,6 +221,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     bookedJobId: null,
     transfer: null,
     turnCount: 0,
+    turnSeq: 0,
     browserDemo: message.customParameters?.browserDemo === 'true',
   };
 
@@ -183,7 +233,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
   return session;
 }
 
-async function runTurn(session: Session, callerText: string): Promise<void> {
+async function runTurn(session: Session, callerText: string, turnToken?: string): Promise<void> {
   if (session.ended) return;
 
   clearSilence(session);
@@ -192,6 +242,9 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
   const abort = new AbortController();
   session.abort = abort;
   session.assistantText = '';
+  const turnId = ++session.turnSeq;
+  const tok = browserToken(session, turnToken);
+  let bookingClose: string | null = null;
 
   if (callerText.trim()) {
     session.conversation.push({ role: 'user', content: callerText });
@@ -217,9 +270,10 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
       onToken: (token) => {
         if (abort.signal.aborted) return;
         session.assistantText += token;
-        sendText(session.ws, token, false);
+        sendText(session.ws, token, false, browserTurn(session, turnId), tok);
       },
       onTool: async (call: ToolInvocation) => {
+        if (abort.signal.aborted) return { output: { aborted: true }, stop: true };
         const result = await runTool(call.name, call.args, ctx);
         session.bookedJobId = ctx.bookedJobId;
 
@@ -232,7 +286,13 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
         });
 
         if (call.name === 'book_appointment') {
-          const output = result.output as { booked?: boolean; job_id?: string; technician?: string; when?: string };
+          const output = result.output as {
+            booked?: boolean;
+            job_id?: string;
+            technician?: string;
+            when?: string;
+            confirmation_text_sent?: boolean;
+          };
           if (output.booked && output.job_id) {
             publish({
               kind: 'job.booked',
@@ -241,9 +301,20 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
               summary: `${output.technician ?? 'technician'} · ${output.when ?? ''}`,
               at: new Date().toISOString(),
             });
+            // The booking already includes the confirmation SMS. Close the call
+            // with a deterministic line so the success path skips a second
+            // model round trip (normally the slowest moment of the call).
+            bookingClose = bookingCloseLine({
+              job_id: output.job_id,
+              technician: output.technician,
+              when: output.when,
+              confirmation_text_sent: output.confirmation_text_sent,
+            });
+            return { output: result.output, stop: true };
           }
         }
 
+        if (abort.signal.aborted) return { output: result.output, stop: true };
         if (result.transfer) {
           session.transfer = result.transfer;
           return { output: result.output, stop: true };
@@ -256,16 +327,25 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
       console.error('[relay] turn failed', error);
       const line = 'Sorry, I hit a snag on my end. Could you say that once more?';
       session.assistantText += line;
-      sendText(session.ws, line, false);
+      sendText(session.ws, line, false, browserTurn(session, turnId), tok);
     }
   } finally {
     if (session.abort === abort) session.abort = null;
   }
 
-  // Interrupted: Twilio already stopped playback, so do not close the utterance.
+  // Interrupted: playback was already cut, so do not close the utterance.
   if (abort.signal.aborted) return;
 
-  sendText(session.ws, '', true);
+  if (bookingClose) {
+    // Stream the scripted confirmation as the tail of this agent turn, then
+    // record it in conversation history for the next caller question.
+    const prefix = session.assistantText && !/\s$/.test(session.assistantText) ? ' ' : '';
+    session.assistantText += prefix + bookingClose;
+    session.conversation.push({ role: 'assistant', content: bookingClose });
+    sendText(session.ws, prefix + bookingClose, false, browserTurn(session, turnId), tok);
+  }
+
+  sendText(session.ws, '', true, browserTurn(session, turnId), tok);
 
   const heard = session.assistantText.trim();
   if (heard) {
@@ -299,7 +379,7 @@ async function runTurn(session: Session, callerText: string): Promise<void> {
     const line = session.browserDemo
       ? "I'm handing you to our on-call manager. This browser demo has no human on the line, so the call ends here."
       : 'One moment, connecting you now.';
-    sendText(session.ws, line, true);
+    sendText(session.ws, line, true, browserTurn(session, turnId), browserToken(session, turnToken));
     store.addTurn(session.callSid, 'agent', line);
     publish({
       kind: 'turn',
@@ -329,18 +409,25 @@ function handleInterrupt(session: Session, utterance: string): void {
   const interruptedAt = partial.indexOf(utterance);
 
   // Record only what the caller actually heard, so the model does not build on
-  // words that were cut off mid-sentence.
+  // words that were cut off mid-sentence. An empty `utterance` means the
+  // caller cut in before any audio was played, so nothing is kept.
   if (partial.trim()) {
-    const kept = interruptedAt >= 0 ? partial.slice(0, interruptedAt + utterance.length) : partial;
-    session.conversation.push({ role: 'assistant', content: kept });
-    store.addTurn(session.callSid, 'agent', `${kept} [interrupted]`);
-    publish({
-      kind: 'turn',
-      callSid: session.callSid,
-      role: 'agent',
-      text: `${kept} [interrupted]`,
-      at: new Date().toISOString(),
-    });
+    const kept = utterance
+      ? interruptedAt >= 0
+        ? partial.slice(0, interruptedAt + utterance.length)
+        : partial
+      : '';
+    if (kept.trim()) {
+      session.conversation.push({ role: 'assistant', content: kept });
+      store.addTurn(session.callSid, 'agent', `${kept} [interrupted]`);
+      publish({
+        kind: 'turn',
+        callSid: session.callSid,
+        role: 'agent',
+        text: `${kept} [interrupted]`,
+        at: new Date().toISOString(),
+      });
+    }
   }
 
   session.assistantText = '';
@@ -360,12 +447,14 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
     case 'setup': {
       const session = startSession(ws, message, message.connectionType === 'reconnect');
       if (message.connectionType === 'reconnect') {
-        sendText(ws, 'Sorry about that, I am still here.', true);
+        const turnId = ++session.turnSeq;
+        sendText(ws, 'Sorry about that, I am still here.', true, browserTurn(session, turnId));
       } else if (message.customParameters?.browserDemo === 'true') {
         // Twilio normally speaks welcomeGreeting from TwiML; the browser demo
         // has no TwiML, so the server opens the call instead.
         const line = buildGreeting();
-        sendText(ws, line, true);
+        const turnId = ++session.turnSeq;
+        sendText(ws, line, true, browserTurn(session, turnId));
         store.addTurn(session.callSid, 'agent', line);
         publish({
           kind: 'turn',
@@ -387,8 +476,19 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
       if (!session) return;
       const text = String(message.voicePrompt ?? '').trim();
       if (!text) return;
+      // The browser page can drop stale tokens itself, so a new caller turn
+      // aborts any reply still streaming right now instead of waiting for its
+      // tail to finish and delaying the new answer. (Twilio's Conversation
+      // Relay needs the normal turn boundary unless it sent an interrupt,
+      // which is already handled above.)
+      if (session.browserDemo && session.abort) {
+        session.abort.abort();
+        session.abort = null;
+      }
+      const inputToken = session.browserDemo ? String(message.turnToken ?? '').slice(0, 80) : '';
+      const turnToken = inputToken || undefined;
       session.chain = session.chain
-        .then(() => runTurn(session, text))
+        .then(() => runTurn(session, text, turnToken))
         .catch((error) => console.error('[relay] queued turn failed', error));
       break;
     }

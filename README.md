@@ -95,7 +95,7 @@ npm run selftest                 # dispatch-board + transcript checks, no networ
 
 Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working.
 
-Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses the browser's speech recognition and speech synthesis, streams each sentence to audio as it arrives (so Dana starts talking before the whole reply is finished), and speaks the same WebSocket protocol as Twilio.
+Open <http://localhost:8080> for the console: live transcript, tool calls, job board, and booked value. Open <http://localhost:8080/demo> to talk to the dispatcher out loud from Chrome or Edge — the page uses continuous browser speech recognition with a live interim transcript, streams each sentence to audio as it arrives (so Dana starts talking before the whole reply is finished), and speaks the same WebSocket protocol as Twilio. Hold **Space** or the **Hold to talk** button to interrupt her at any point and release to send; headphones give the cleanest microphone pickup, and the typed box works as a fallback when the mic is blocked.
 
 ## Wiring it to a phone number
 

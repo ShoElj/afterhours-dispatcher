@@ -30,16 +30,17 @@
   .dot.live { background: var(--accent); box-shadow: 0 0 0 3px rgba(53,211,154,.16); }
   .dot.speak { background: #5aa6ef; box-shadow: 0 0 0 3px rgba(90,166,239,.16); }
   .dot.think { background: #f0b429; box-shadow: 0 0 0 3px rgba(240,180,41,.16); }
-  .feed { height: 420px; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .feed { height: 400px; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
   .feed:empty::before {
-    content: "Press Start call and allow the microphone. Speak as the caller.";
-    color: var(--muted); font-size: 13px; margin: auto; text-align: center; max-width: 300px;
+    content: "Press Start call and allow the microphone. Speak when the line is open — or hold Space to talk.";
+    color: var(--muted); font-size: 13px; margin: auto; text-align: center; max-width: 310px;
   }
   .turn { max-width: 86%; padding: 9px 13px; border-radius: 13px; font-size: 14px; }
   .turn.caller { align-self: flex-end; background: #1c2a3e; border: 1px solid #2a3c57; }
+  .turn.caller.pending { opacity: .72; border-style: dashed; font-style: italic; }
   .turn.agent { align-self: flex-start; background: rgba(53,211,154,.1); border: 1px solid rgba(53,211,154,.26); }
-  .sys { align-self: center; color: var(--muted); font-size: 12px; }
-  .controls { border-top: 1px solid var(--line); padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .sys { align-self: center; color: var(--muted); font-size: 12px; text-align: center; }
+  .controls { border-top: 1px solid var(--line); padding: 14px; display: flex; flex-direction: column; gap: 9px; }
   .row { display: flex; gap: 8px; }
   button {
     font: inherit; font-weight: 600; border-radius: 11px; border: 1px solid var(--line);
@@ -48,12 +49,17 @@
   button.primary { background: linear-gradient(160deg, var(--accent), #1b8f68); color: #04231a; border: 0; flex: 1; }
   button.danger { color: var(--red); border-color: rgba(239,90,90,.4); background: rgba(239,90,90,.08); }
   button:disabled { opacity: .45; cursor: not-allowed; }
+  #ptt {
+    width: 100%; border-color: rgba(53,211,154,.35); background: rgba(53,211,154,.08);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #ptt.active { background: linear-gradient(160deg, var(--accent), #1b8f68); color: #04231a; border-color: transparent; }
   input {
     flex: 1; font: inherit; color: var(--text); background: var(--panel-2);
     border: 1px solid var(--line); border-radius: 11px; padding: 11px 13px; outline: none;
   }
   input:focus { border-color: #2f4360; }
-  .hint { color: var(--muted); font-size: 12px; text-align: center; }
+  .hint { color: var(--muted); font-size: 12px; text-align: center; line-height: 1.45; }
   @media (max-width: 560px) { .feed { height: 46vh; } }
 </style>
 </head>
@@ -69,11 +75,12 @@
       <button class="primary" id="start">Start call</button>
       <button class="danger" id="hangup" disabled>Hang up</button>
     </div>
+    <button id="ptt" disabled aria-pressed="false" title="Hold while you speak; release to send. Spacebar works too.">Hold to talk — or hold Space</button>
     <div class="row">
       <input id="typed" placeholder="No mic? Type what the caller says…" autocomplete="off" />
       <button id="send" disabled>Send</button>
     </div>
-    <div class="hint" id="hint">Uses your browser's speech recognition and speech synthesis. Chrome or Edge work best.</div>
+    <div class="hint" id="hint">Speak when the line is open, or hold Space / Hold to talk to interrupt. Use headphones for the cleanest mic pickup; typing works too.</div>
   </div>
 </div>
 
@@ -87,21 +94,57 @@
   const sendBtn = document.getElementById('send');
   const typed = document.getElementById('typed');
   const hint = document.getElementById('hint');
+  const pttBtn = document.getElementById('ptt');
+
+  const HINT_DEFAULT = 'Speak when the line is open, or hold Space / Hold to talk to interrupt. Use headphones for the cleanest mic pickup; typing works too.';
+  const PTT_LABEL = 'Hold to talk — or hold Space';
+  const PTT_ACTIVE_LABEL = 'Listening… release to send';
+  // Speech engines are tuned for different accents; try the local English first
+  // and step down when the browser says the language is unsupported.
+  const LANGS = ['en-NG', 'en-GB', 'en-US'];
+  const ENDPOINT_MS = 850;      // auto mode: send after this much quiet in speech updates
+  const SPEECH_END_MS = 550;    // auto mode: send sooner once the engine hears speech stop
+  const PTT_FLUSH_MS = 340;     // grace period for final results after releasing PTT
+  const MIC_REOPEN_MS = 140;    // let the speaker tail decay after TTS ends
+  const REC_RESTART_MS = 160;   // quick recovery when the recognition session ends
 
   let ws = null;
-  let recognition = null;
   let active = false;
-  let speaking = false;
-  let listening = false;
-  let micBlocked = false; // permission denied or no recognizer: typed fallback only
-  const HINT_DEFAULT = 'Uses your browser\'s speech recognition and speech synthesis. Chrome or Edge work best.';
-  let turnText = '';      // tokens accumulated for the agent turn being spoken
-  let spokenChars = 0;    // how much of turnText has already been queued for speech
-  let liveBubble = null;  // agent bubble updated live while tokens stream in
-  let speakQueue = [];    // sentence-sized utterances waiting for TTS
-  let lastAgentLine = ''; // used to reject the mic hearing Dana's own voice
-  let speechSeq = 0;      // guards callbacks from a cancelled utterance
+  let speaking = false;         // TTS is producing audio (queue non-empty or utterance live)
+  let agentTurnActive = false;  // a caller turn was sent and its reply has not finished arriving
+  let micBlocked = false;       // permission denied or no recognizer: typed fallback only
+  let pttHeld = false;
+  let pttSource = null;         // 'key' | 'pointer'
+
+  // --- recognition state -------------------------------------------------
+  let rec = null;
+  let recMode = null;           // 'auto' | 'ptt' | 'ptt-release'
+  let recSeq = 0;               // guards callbacks from a detached recognition session
+  let langIndex = 0;
+  let recCommitted = '';        // final text from the current recognition session
+  let recInterim = '';          // interim text from the current recognition session
+  let recFinalizedCount = 0;
+  let pttSavedText = '';        // PTT text carried across an engine auto-restart
+  let lastRecError = '';
+  let pendingBubble = null;
+  let endpointTimer = null;
+  let releaseTimer = null;
+  let restartTimer = null;
+  let listenTimer = null;
+
+  // --- agent turn state --------------------------------------------------
+  let turnText = '';            // tokens accumulated for the agent turn being spoken
+  let spokenChars = 0;          // how much of turnText has already been queued for speech
+  let liveBubble = null;        // agent bubble updated live while tokens stream in
+  let speakQueue = [];          // sentence-sized utterances waiting for TTS
+  let lastAgentLine = '';       // used to reject the mic hearing Dana's own voice
+  let speechSeq = 0;            // guards callbacks from a cancelled utterance
   let voice = null;
+  let localTurnSeq = 0;
+  let awaitingTurnToken = null; // token of the caller turn whose reply we still expect
+  let currentAgentTurnId = null;
+  const ignoredTurnIds = new Set();
+  let echoNoticeAt = 0;
 
   // Slightly slower and lower than default: warmer, calmer dispatcher voice.
   const VOICE_RATE = 1.04;
@@ -120,12 +163,13 @@
     dot.className = 'dot' + (mode ? ' ' + mode : '');
   }
 
-  function bubble(role, text) {
+  function bubble(role, text, extraClass) {
     const el = document.createElement('div');
-    el.className = 'turn ' + role;
+    el.className = 'turn ' + role + (extraClass ? ' ' + extraClass : '');
     el.textContent = text;
     feed.appendChild(el);
     feed.scrollTop = feed.scrollHeight;
+    return el;
   }
 
   function system(text) {
@@ -134,6 +178,10 @@
     el.textContent = text;
     feed.appendChild(el);
     feed.scrollTop = feed.scrollHeight;
+  }
+
+  function collapse(text) {
+    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
   }
 
   function normalizeSpeech(text) {
@@ -161,16 +209,417 @@
     return hits / words.length >= 0.7;
   }
 
+  // ---------------------------------------------------------------------
+  // Pending caller bubble (live interim transcript)
+  // ---------------------------------------------------------------------
+  function updatePendingBubble() {
+    const text = currentRecText();
+    if (!text) { clearPendingBubble(); return; }
+    if (!pendingBubble) pendingBubble = bubble('caller', text, 'pending');
+    else {
+      pendingBubble.textContent = text;
+      feed.scrollTop = feed.scrollHeight;
+    }
+  }
+
+  function clearPendingBubble() {
+    if (!pendingBubble) return;
+    pendingBubble.remove();
+    pendingBubble = null;
+  }
+
+  function finalizePendingBubble(text) {
+    if (pendingBubble) {
+      pendingBubble.className = 'turn caller';
+      pendingBubble.textContent = text;
+      pendingBubble = null;
+      feed.scrollTop = feed.scrollHeight;
+    } else {
+      bubble('caller', text);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Timers
+  // ---------------------------------------------------------------------
+  function clearRecTimers() {
+    if (endpointTimer) { clearTimeout(endpointTimer); endpointTimer = null; }
+    if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
+  }
+  function clearRestartTimer() {
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+  }
+  function clearListenTimer() {
+    if (listenTimer) { clearTimeout(listenTimer); listenTimer = null; }
+  }
+
+  // ---------------------------------------------------------------------
+  // Speech recognition (continuous + interim, auto-listen and push-to-talk)
+  // ---------------------------------------------------------------------
+  function bestTranscript(result) {
+    let best = result[0] || null;
+    for (let i = 1; i < result.length; i += 1) {
+      const cand = result[i];
+      if (!cand) continue;
+      if (best && (cand.confidence || 0) > (best.confidence || 0) + 0.08) best = cand;
+    }
+    return best && best.transcript ? String(best.transcript) : '';
+  }
+
+  function currentRecText() {
+    const parts = [];
+    if (pttSavedText) parts.push(pttSavedText);
+    if (recCommitted) parts.push(recCommitted);
+    if (recInterim) parts.push(recInterim);
+    return collapse(parts.join(' '));
+  }
+
+  /** Detach handlers and abort/stop the live recognizer. Returns nothing; the
+   *  accumulated text stays in the module variables for the caller to use. */
+  function dropRec(abort = true) {
+    if (!rec) { clearRecTimers(); return; }
+    const r = rec;
+    rec = null;
+    recMode = null;
+    recSeq += 1;
+    clearRecTimers();
+    r.onstart = null;
+    r.onspeechend = null;
+    r.onresult = null;
+    r.onerror = null;
+    r.onend = null;
+    try { abort ? r.abort() : r.stop(); } catch {}
+  }
+
+  function stopRecognition(abort = true) {
+    clearRestartTimer();
+    dropRec(abort);
+  }
+
+  function startRecognition(mode) {
+    if (!active || micBlocked || !SpeechRecognition) return false;
+    if (rec) return false;
+    if (mode === 'auto' && (speaking || agentTurnActive || pttHeld)) return false;
+    if (mode === 'ptt' && !pttHeld) return false;
+
+    let r;
+    try {
+      r = new SpeechRecognition();
+    } catch {
+      blockMic('Speech recognition could not start — type below instead.');
+      return false;
+    }
+    const seq = ++recSeq;
+    rec = r;
+    recMode = mode;
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+    lastRecError = '';
+
+    r.lang = LANGS[Math.min(langIndex, LANGS.length - 1)];
+    r.continuous = true;
+    r.interimResults = true;
+    r.maxAlternatives = 3;
+
+    const alive = () => rec === r && seq === recSeq;
+
+    r.onstart = () => {
+      if (!alive()) return;
+      if (recMode === 'ptt') setStatus('listening — release to send', 'live');
+      else if (recMode === 'auto') setStatus('listening…', 'live');
+    };
+
+    r.onspeechend = () => {
+      if (!alive()) return;
+      if (recMode === 'auto') scheduleEndpoint(SPEECH_END_MS);
+    };
+
+    r.onresult = (event) => {
+      if (!alive()) return;
+      let committed = recCommitted;
+      let count = recFinalizedCount;
+      const interimParts = [];
+      for (let i = 0; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        if (!result) continue;
+        const text = collapse(bestTranscript(result));
+        if (result.isFinal) {
+          if (text && i >= recFinalizedCount) committed = collapse([committed, text].filter(Boolean).join(' '));
+          count = Math.max(count, i + 1);
+        } else if (i >= recFinalizedCount && text) {
+          interimParts.push(text);
+        }
+      }
+      recCommitted = committed;
+      recFinalizedCount = count;
+      recInterim = collapse(interimParts.join(' '));
+      updatePendingBubble();
+
+      if (recMode === 'auto') scheduleEndpoint(ENDPOINT_MS);
+      else if (recMode === 'ptt-release') scheduleReleaseFlush(90);
+    };
+
+    r.onerror = (event) => {
+      if (!alive()) return;
+      const err = (event && event.error) || '';
+      if (recMode === 'ptt-release') { finishPttRelease(); return; }
+      if (err === 'aborted') return;
+      if (err === 'not-allowed' || err === 'service-not-allowed') { blockMic(); return; }
+      if (err === 'audio-capture') {
+        blockMic('No microphone found — plug one in and reload, or just type below.');
+        return;
+      }
+      if (err === 'language-not-supported') {
+        const wasPtt = recMode === 'ptt';
+        const carry = wasPtt ? currentRecText() : '';
+        stopRecognition(true);
+        if (wasPtt) {
+          pttSavedText = carry;
+          recCommitted = '';
+          recInterim = '';
+          recFinalizedCount = 0;
+          updatePendingBubble();
+        }
+        if (langIndex < LANGS.length - 1) {
+          langIndex += 1;
+          scheduleRecRestart(wasPtt && pttHeld ? 'ptt' : 'auto', 120);
+        } else {
+          blockMic('Speech recognition does not support these languages — type below instead.');
+        }
+        return;
+      }
+      // 'no-speech', 'network', etc. are followed by onend, which restarts.
+      lastRecError = err;
+    };
+
+    r.onend = () => {
+      if (!alive()) return;
+      const endedMode = recMode;
+      rec = null;
+      recMode = null;
+      recSeq += 1;
+      clearRecTimers();
+
+      if (endedMode === 'ptt-release') { finishPttRelease(); return; }
+
+      if (endedMode === 'ptt') {
+        if (pttHeld) {
+          // Carry what we heard into the next recognition session and keep the
+          // mic open while the caller is still holding the button / Spacebar.
+          pttSavedText = currentRecText();
+          recCommitted = '';
+          recInterim = '';
+          recFinalizedCount = 0;
+          const delay = lastRecError === 'network' ? 900 : REC_RESTART_MS;
+          scheduleRecRestart('ptt', delay);
+        } else {
+          finishPttRelease();
+        }
+        return;
+      }
+
+      // Auto mode: the engine stopped. If it heard words, treat that as the
+      // endpoint; otherwise reopen the mic unless the agent has the floor.
+      const text = currentRecText();
+      if (text) {
+        if (!speaking && !agentTurnActive && !pttHeld) submitCallerText(text);
+        return;
+      }
+      if (active && !speaking && !agentTurnActive && !pttHeld && !micBlocked) {
+        scheduleRecRestart('auto', lastRecError === 'network' ? 900 : REC_RESTART_MS);
+      }
+    };
+
+    try {
+      r.start();
+    } catch (error) {
+      const message = String((error && error.message) || error || '').toLowerCase();
+      if (rec === r) { rec = null; recMode = null; recSeq += 1; }
+      r.onstart = r.onspeechend = r.onresult = r.onerror = r.onend = null;
+      if (message.includes('language') && langIndex < LANGS.length - 1) langIndex += 1;
+      if (active && !micBlocked) scheduleRecRestart(mode === 'ptt' && pttHeld ? 'ptt' : 'auto', 300);
+      return false;
+    }
+
+    if (mode === 'ptt') setStatus('listening — release to send', 'live');
+    else setStatus('listening…', 'live');
+    return true;
+  }
+
+  function scheduleRecRestart(mode, delay) {
+    clearRestartTimer();
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (!active || micBlocked) return;
+      if (mode === 'ptt') {
+        if (pttHeld && !rec) startRecognition('ptt');
+      } else {
+        startListening();
+      }
+    }, delay);
+  }
+
+  function scheduleListen(delay) {
+    clearListenTimer();
+    listenTimer = setTimeout(() => {
+      listenTimer = null;
+      startListening();
+    }, delay == null ? MIC_REOPEN_MS : delay);
+  }
+
+  function startListening() {
+    if (!active || speaking || agentTurnActive || pttHeld || micBlocked || !SpeechRecognition) return;
+    if (rec) return;
+    pttSavedText = '';
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+    startRecognition('auto');
+  }
+
+  function scheduleEndpoint(delay) {
+    if (endpointTimer) { clearTimeout(endpointTimer); endpointTimer = null; }
+    if (recMode !== 'auto') return;
+    endpointTimer = setTimeout(() => {
+      endpointTimer = null;
+      if (recMode !== 'auto' || !rec) return;
+      if (!active || speaking || agentTurnActive || pttHeld) return;
+      const text = currentRecText();
+      if (text) submitCallerText(text);
+    }, delay);
+  }
+
+  function scheduleReleaseFlush(delay) {
+    if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
+    releaseTimer = setTimeout(finishPttRelease, delay);
+  }
+
+  function blockMic(message) {
+    micBlocked = true;
+    pttHeld = false;
+    pttSource = null;
+    pttBtn.classList.remove('active');
+    pttBtn.textContent = PTT_LABEL;
+    pttBtn.setAttribute('aria-pressed', 'false');
+    pttBtn.disabled = true;
+    clearListenTimer();
+    stopRecognition(true);
+    clearPendingBubble();
+    pttSavedText = '';
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+    hint.textContent = message || 'Microphone blocked. Allow mic access and reload — or just type below, the call works the same.';
+    if (active && !speaking) setStatus('type below');
+  }
+
+  // ---------------------------------------------------------------------
+  // Push-to-talk: interrupt Dana, record while held, send on release
+  // ---------------------------------------------------------------------
+  function startPtt(source) {
+    if (!active || micBlocked || pttHeld || !SpeechRecognition) return;
+    pttHeld = true;
+    pttSource = source;
+    pttBtn.classList.add('active');
+    pttBtn.textContent = PTT_ACTIVE_LABEL;
+    pttBtn.setAttribute('aria-pressed', 'true');
+
+    // Tell the server to stop generating the reply we are interrupting, keeping
+    // only the words the caller actually heard. This also saves model latency.
+    const spokenSoFar = turnText.slice(0, Math.max(0, Math.min(spokenChars, turnText.length)));
+    const hadAgentTurn = agentTurnActive || awaitingTurnToken !== null || speaking || liveBubble !== null;
+    if (hadAgentTurn && ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ type: 'interrupt', utteranceUntilInterrupt: spokenSoFar })); } catch {}
+    }
+
+    // Everything still in flight for the old turn is now stale.
+    awaitingTurnToken = null;
+    agentTurnActive = false;
+    if (currentAgentTurnId !== null) ignoredTurnIds.add(currentAgentTurnId);
+
+    clearListenTimer();
+    clearPendingBubble();
+    resetSpeech();
+    abortLiveTurn();
+    stopRecognition(true);
+
+    pttSavedText = '';
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+    clearPendingBubble();
+    setStatus('listening — release to send', 'live');
+    // Tiny delay so the audio tail from the cut-off TTS does not leak into the mic.
+    scheduleRecRestart('ptt', 80);
+  }
+
+  function releasePtt(source) {
+    if (!pttHeld) return;
+    if (source && pttSource && source !== pttSource) return;
+    pttHeld = false;
+    pttSource = null;
+    pttBtn.classList.remove('active');
+    pttBtn.textContent = PTT_LABEL;
+    pttBtn.setAttribute('aria-pressed', 'false');
+    clearRestartTimer();
+    clearListenTimer();
+
+    if (!rec || recMode !== 'ptt') {
+      // Recognition never opened (permission prompt pending or engine error).
+      stopRecognition(true);
+      finishPttRelease();
+      return;
+    }
+    // Ask the engine to flush final results, with a short grace period. Keep
+    // handlers attached until onend or the release timer; no new speech counts
+    // after the user lets go.
+    recMode = 'ptt-release';
+    clearRecTimers();
+    setStatus('sending…', 'think');
+    try {
+      rec.stop();
+    } catch {
+      finishPttRelease();
+      return;
+    }
+    releaseTimer = setTimeout(finishPttRelease, PTT_FLUSH_MS);
+  }
+
+  function finishPttRelease() {
+    if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; }
+    const text = currentRecText();
+    stopRecognition(true);
+    pttSavedText = '';
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+    clearRestartTimer();
+    clearListenTimer();
+    if (!active) { clearPendingBubble(); return; }
+    if (text) {
+      submitCallerText(text);
+      return;
+    }
+    clearPendingBubble();
+    if (micBlocked) { setStatus('type below'); return; }
+    setStatus('listening…', 'live');
+    scheduleListen(180);
+  }
+
+  // ---------------------------------------------------------------------
+  // Text-to-speech
+  // ---------------------------------------------------------------------
   function resetSpeech() {
     speechSeq += 1;
     speakQueue = [];
-    speechSynthesis.cancel();
+    try { speechSynthesis.cancel(); } catch {}
     speaking = false;
   }
 
   /** Queue a chunk for speech; split into sentences so pauses sound natural. */
   function enqueueSpeech(text) {
-    const clean = text.replace(/\s+/g, ' ').trim();
+    const clean = collapse(text);
     if (!clean) return;
     const pieces = clean.match(/[^.!?]+[.!?]+["')\]]*|[^.!?]+$/g) || [clean];
     for (const piece of pieces) {
@@ -180,39 +629,55 @@
     if (!speaking) pumpSpeech();
   }
 
-  /** Speak queued sentences one after another; reopen the mic only when empty.
-   *  Speaking sentence one while sentence two is still streaming cuts the
-   *  silence the caller hears after they finish talking. */
+  /** Speak queued sentences one after another. The mic is reopened only when
+   *  the TTS queue is empty AND the whole agent turn has finished arriving, so
+   *  Dana never starts talking over the caller mid-reply. */
   function pumpSpeech() {
     const next = speakQueue.shift();
     if (!next) {
       speaking = false;
       if (!active) return;
+      if (agentTurnActive) {
+        // Model is still thinking/streaming; finishAgentTurn reopens the mic.
+        setStatus('thinking…', 'think');
+        return;
+      }
       if (micBlocked) { setStatus('type below'); return; }
-      // Let the speaker tail decay before opening the mic again.
-      setTimeout(startListening, 300);
+      if (!pttHeld) scheduleListen(MIC_REOPEN_MS);
       return;
     }
     if (!speaking) {
       // Never leave the microphone running while Dana talks: on laptop speakers
       // the recognizer happily transcribes the agent and sends it back as the
       // caller, which derails the whole call.
-      stopListening(true);
+      clearListenTimer();
+      stopRecognition(true);
+      speaking = true;
       if (active) setStatus('agent speaking', 'speak');
     }
-    speaking = true;
     const seq = speechSeq;
     const utterance = new SpeechSynthesisUtterance(next);
     if (voice) utterance.voice = voice;
     utterance.rate = VOICE_RATE;
     utterance.pitch = VOICE_PITCH;
-    const nextPiece = () => {
-      if (seq !== speechSeq) return; // interrupted or call ended
+    let done = false;
+    let watchdog = null;
+    const finish = () => {
+      if (done || seq !== speechSeq) return; // interrupted or call ended
+      done = true;
+      if (watchdog) { clearTimeout(watchdog); watchdog = null; }
       pumpSpeech();
     };
-    utterance.onend = nextPiece;
-    utterance.onerror = nextPiece;
-    speechSynthesis.speak(utterance);
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    // Some browsers occasionally swallow onend; never leave the demo stuck on
+    // "agent speaking" because of it.
+    watchdog = setTimeout(finish, 2500 + next.length * 115);
+    try {
+      speechSynthesis.speak(utterance);
+    } catch {
+      finish();
+    }
   }
 
   function feedAgentToken(token) {
@@ -228,17 +693,24 @@
     }
 
     // Flush complete sentences to TTS while the rest of the turn still streams.
-    const sentenceEnd = /[.!?]+["')\]]*\s+/g;
+    // A sentence ending at the end of the buffer counts immediately; waiting
+    // for the next token's trailing space would add dead air to every reply.
+    const sentenceEnd = /[.!?]+["')\]]*(?:\s+|$)/g;
     sentenceEnd.lastIndex = spokenChars;
     let boundary = -1;
     let match;
-    while ((match = sentenceEnd.exec(turnText))) boundary = match.index + match[0].length;
+    while ((match = sentenceEnd.exec(turnText))) {
+      const cut = match.index + match[0].length;
+      if (cut > spokenChars) { boundary = cut; break; }
+    }
     // A long clause with no punctuation should not leave the caller in silence.
-    if (boundary < 0 && turnText.length - spokenChars > 130) {
+    if (boundary < 0 && turnText.length - spokenChars > 80) {
       const slice = turnText.slice(spokenChars);
-      const cuts = [slice.lastIndexOf(', '), slice.lastIndexOf('; '), slice.lastIndexOf(' — ')].sort((a, b) => b - a);
-      const cut = cuts.find((c) => c > 60) ?? slice.lastIndexOf(' ');
-      if (cut > 40) boundary = spokenChars + cut + 1;
+      const cuts = [slice.lastIndexOf(', '), slice.lastIndexOf('; '), slice.lastIndexOf(' — '), slice.lastIndexOf(': ')]
+        .filter((c) => c > 32)
+        .sort((a, b) => b - a);
+      const cut = cuts.length ? cuts[0] : slice.lastIndexOf(' ');
+      if (cut > 32) boundary = spokenChars + cut + 1;
     }
     if (boundary > spokenChars) {
       enqueueSpeech(turnText.slice(spokenChars, boundary));
@@ -248,6 +720,7 @@
 
   function finishAgentTurn() {
     const text = turnText.trim();
+    agentTurnActive = false;
     if (spokenChars < turnText.length) enqueueSpeech(turnText.slice(spokenChars));
     turnText = '';
     spokenChars = 0;
@@ -256,10 +729,13 @@
       else bubble('agent', text);
       feed.scrollTop = feed.scrollHeight;
       lastAgentLine = text;
-    } else if (active && !speaking) {
-      if (micBlocked) setStatus('type below');
-      else startListening();
+    } else if (liveBubble) {
+      liveBubble.remove();
+      liveBubble = null;
     }
+    // If nothing is queued or playing, pumpSpeech reopens the mic now that the
+    // turn is genuinely done. If TTS is still going, it reopens when it ends.
+    if (!speaking) pumpSpeech();
   }
 
   /** A caller turn interrupts Dana; keep whatever was already displayed. */
@@ -274,93 +750,130 @@
     spokenChars = 0;
   }
 
-  function startListening() {
-    if (!active || speaking || micBlocked || !recognition || listening) return;
-    try {
-      recognition.start();
-      listening = true;
-      setStatus('listening…', 'live');
-    } catch { /* already started */ }
-  }
+  // ---------------------------------------------------------------------
+  // Sending caller text
+  // ---------------------------------------------------------------------
+  function submitCallerText(rawText) {
+    const text = collapse(rawText);
+    if (!text) { clearPendingBubble(); return; }
+    if (!active || !ws || ws.readyState !== WebSocket.OPEN) { clearPendingBubble(); return; }
 
-  function stopListening(abort = false) {
-    if (!recognition) return;
-    try { abort ? recognition.abort() : recognition.stop(); } catch {}
-    listening = false;
-  }
+    if (looksLikeEcho(text)) {
+      const now = Date.now();
+      if (now - echoNoticeAt > 3000) {
+        echoNoticeAt = now;
+        system('ignored echo of Dana\'s voice — hold Space to interrupt, or type below');
+        hint.textContent = 'Echo detected. Headphones give the cleanest demo; typing works too.';
+      }
+      clearPendingBubble();
+      stopRecognition(true);
+      clearListenTimer();
+      pttSavedText = '';
+      recCommitted = '';
+      recInterim = '';
+      recFinalizedCount = 0;
+      if (active && !micBlocked && !pttHeld) scheduleListen(350);
+      return;
+    }
 
-  function sendCallerText(text) {
-    if (!active || !ws || ws.readyState !== WebSocket.OPEN || !text.trim()) return;
     // A new caller turn interrupts whatever Dana was saying, like a real call.
+    // Mark the old reply stale so tail tokens arriving late are ignored.
+    if (currentAgentTurnId !== null) ignoredTurnIds.add(currentAgentTurnId);
     resetSpeech();
     abortLiveTurn();
-    stopListening(true);
-    bubble('caller', text);
+    stopRecognition(true);
+    clearPendingBubble();
+    clearListenTimer();
+    pttSavedText = '';
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+
+    localTurnSeq += 1;
+    const token = 't' + localTurnSeq;
+    awaitingTurnToken = token;
+    finalizePendingBubble(text);
+    agentTurnActive = true;
     setStatus('thinking…', 'think');
-    ws.send(JSON.stringify({ type: 'prompt', voicePrompt: text, last: true }));
+    try {
+      ws.send(JSON.stringify({ type: 'prompt', voicePrompt: text, last: true, turnToken: token }));
+    } catch {
+      agentTurnActive = false;
+      awaitingTurnToken = null;
+      system('connection lost');
+    }
   }
 
+  // ---------------------------------------------------------------------
+  // WebSocket call
+  // ---------------------------------------------------------------------
   function setupRecognition() {
     if (!SpeechRecognition) {
       micBlocked = true;
-      hint.textContent = 'This browser has no speech recognition — type the caller lines below instead.';
+      pttBtn.disabled = true;
+      hint.textContent = 'This browser has no speech recognition — type the caller lines below instead. Chrome or Edge work best.';
       return;
     }
-    recognition = new SpeechRecognition();
-    recognition.lang = 'en-US';
-    recognition.interimResults = false;
-    recognition.continuous = false;
-    recognition.maxAlternatives = 1;
-
-    recognition.onresult = (event) => {
-      const text = event.results[0][0].transcript;
-      if (looksLikeEcho(text)) {
-        system('ignored echo of the agent voice — use headphones or type below');
-        hint.textContent = 'Echo detected. Headphones give the cleanest demo; typing works too.';
-        return;
-      }
-      sendCallerText(text);
-    };
-    recognition.onend = () => {
-      listening = false;
-      // Silence with no result: keep the line open, try again unless the agent is talking.
-      if (active && !speaking && !micBlocked && statusEl.textContent !== 'thinking…') {
-        setTimeout(startListening, 350);
-      }
-    };
-    recognition.onerror = (event) => {
-      listening = false;
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        micBlocked = true;
-        hint.textContent = 'Microphone blocked. Allow mic access and reload — or just type below, the call works the same.';
-        if (active && !speaking) setStatus('type below');
-      }
-    };
+    micBlocked = false;
+    pttBtn.disabled = false;
   }
 
   function connect() {
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${scheme}://${location.host}/ws`);
+    const socket = new WebSocket(`${scheme}://${location.host}/ws`);
+    ws = socket;
     // +1 555 XXX XXXX: seven random digits after the 555 area code, valid E.164.
     const from = '+1555' + String(Math.floor(1000000 + Math.random() * 8999999));
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({
-        type: 'setup', callSid: 'CAweb' + Date.now(), from, to: '+15550100001',
-        direction: 'inbound', callType: 'WEB', connectionType: 'initial',
-        customParameters: { browserDemo: 'true' },
-      }));
+    socket.onopen = () => {
+      if (ws !== socket) return;
+      try {
+        socket.send(JSON.stringify({
+          type: 'setup', callSid: 'CAweb' + Date.now(), from, to: '+15550100001',
+          direction: 'inbound', callType: 'WEB', connectionType: 'initial',
+          customParameters: { browserDemo: 'true' },
+        }));
+      } catch {
+        system('could not start the call — press Start call to retry');
+        endCall();
+        return;
+      }
       system('call connected · ' + from);
     };
 
-    ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
+      if (ws !== socket) return;
       let m;
       try { m = JSON.parse(event.data); } catch { return; }
 
       if (m.type === 'text') {
+        const hasToken = typeof m.turnToken === 'string' && m.turnToken.length > 0;
+        if (pttHeld) {
+          // The caller holds the floor: drop Dana's frames while recording.
+          if (typeof m.turnId === 'number') ignoredTurnIds.add(m.turnId);
+          return;
+        }
+        if (hasToken) {
+          // Reply to a caller turn we already abandoned (interrupted or timed out).
+          if (m.turnToken !== awaitingTurnToken) return;
+        } else {
+          // Server-initiated line (greeting, nudge, reconnect). Ignore it while
+          // a caller turn is waiting, or if its server turn was interrupted.
+          if (awaitingTurnToken !== null) return;
+          if (typeof m.turnId === 'number' && ignoredTurnIds.has(m.turnId)) return;
+        }
+        if (typeof m.turnId === 'number') {
+          if (ignoredTurnIds.has(m.turnId)) return;
+          currentAgentTurnId = m.turnId;
+        }
         if (m.token) feedAgentToken(m.token);
-        if (m.last) finishAgentTurn();
+        if (m.last) {
+          if (hasToken) awaitingTurnToken = null;
+          finishAgentTurn();
+        }
+        return;
       }
+
       if (m.type === 'end') {
         let info = {};
         try { info = JSON.parse(m.handoffData || '{}'); } catch {}
@@ -371,6 +884,8 @@
           if (spokenChars < turnText.length) enqueueSpeech(turnText.slice(spokenChars));
           turnText = '';
           spokenChars = 0;
+          agentTurnActive = false;
+          awaitingTurnToken = null;
           if (text) {
             if (liveBubble) liveBubble.textContent = text;
             else bubble('agent', text);
@@ -386,18 +901,37 @@
         );
         // Let the last spoken line finish instead of cutting it off.
         endCall(false);
+        return;
       }
+
       if (m.type === 'error') system('error: ' + m.description);
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      ws = null;
       if (active) { system('connection closed'); endCall(); }
     };
   }
 
   function endCall(stopSpeech = true) {
     active = false;
-    stopListening();
+    agentTurnActive = false;
+    awaitingTurnToken = null;
+    pttHeld = false;
+    pttSource = null;
+    pttBtn.classList.remove('active');
+    pttBtn.textContent = PTT_LABEL;
+    pttBtn.setAttribute('aria-pressed', 'false');
+    pttBtn.disabled = true;
+    clearListenTimer();
+    clearRestartTimer();
+    stopRecognition(true);
+    clearPendingBubble();
+    pttSavedText = '';
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
     if (stopSpeech) resetSpeech();
     startBtn.disabled = false;
     hangupBtn.disabled = true;
@@ -407,13 +941,31 @@
 
   startBtn.onclick = () => {
     resetSpeech();
+    stopRecognition(true);
+    clearListenTimer();
+    clearRestartTimer();
     active = true;
-    micBlocked = false;
+    agentTurnActive = false;
+    awaitingTurnToken = null;
+    currentAgentTurnId = null;
+    ignoredTurnIds.clear();
+    localTurnSeq = 0;
+    pttHeld = false;
+    pttSource = null;
+    pttBtn.classList.remove('active');
+    pttBtn.textContent = PTT_LABEL;
+    pttBtn.setAttribute('aria-pressed', 'false');
     hint.textContent = HINT_DEFAULT;
     lastAgentLine = '';
     liveBubble = null;
     turnText = '';
     spokenChars = 0;
+    recCommitted = '';
+    recInterim = '';
+    recFinalizedCount = 0;
+    pttSavedText = '';
+    echoNoticeAt = 0;
+    clearPendingBubble();
     feed.innerHTML = '';
     startBtn.disabled = true;
     hangupBtn.disabled = false;
@@ -424,7 +976,11 @@
   };
 
   hangupBtn.onclick = () => {
-    if (ws) ws.close();
+    if (ws) {
+      const socket = ws;
+      ws = null;
+      try { socket.close(); } catch {}
+    }
     endCall();
   };
 
@@ -432,10 +988,42 @@
     const text = typed.value.trim();
     if (!text) return;
     typed.value = '';
-    sendCallerText(text);
+    submitCallerText(text);
   }
   sendBtn.onclick = submitTyped;
   typed.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitTyped(); });
+
+  // ---------------------------------------------------------------------
+  // Push-to-talk bindings: button/pointer and Spacebar (when not typing)
+  // ---------------------------------------------------------------------
+  pttBtn.addEventListener('pointerdown', (e) => {
+    const button = typeof e.button === 'number' ? e.button : 0;
+    if (button !== 0) return;
+    e.preventDefault();
+    try { pttBtn.setPointerCapture(e.pointerId); } catch {}
+    startPtt('pointer');
+  });
+  pttBtn.addEventListener('contextmenu', (e) => e.preventDefault());
+  window.addEventListener('pointerup', () => { if (pttHeld && pttSource === 'pointer') releasePtt('pointer'); });
+  window.addEventListener('pointercancel', () => { if (pttHeld && pttSource === 'pointer') releasePtt('pointer'); });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat) return;
+    const el = document.activeElement;
+    const tag = el && el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (el && el.isContentEditable)) return;
+    if (!active || micBlocked || pttHeld || !SpeechRecognition) return;
+    e.preventDefault();
+    startPtt('key');
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code !== 'Space') return;
+    if (pttHeld && pttSource === 'key') {
+      e.preventDefault();
+      releasePtt('key');
+    }
+  });
+  window.addEventListener('blur', () => { if (pttHeld) releasePtt(); });
 </script>
 </body>
 </html>
