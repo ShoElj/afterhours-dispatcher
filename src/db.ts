@@ -388,6 +388,8 @@ function insertJob(input: BookingInput): BookedJob {
 
 export function jobsByPhone(phone: string): BookedJob[] {
   const digits = phone.replace(/\D/g, '').slice(-10);
+  // A withheld number would otherwise match every job on the board.
+  if (digits.length < 7) return [];
   const rows = db
     .prepare(
       `SELECT j.*, t.name AS tech_name

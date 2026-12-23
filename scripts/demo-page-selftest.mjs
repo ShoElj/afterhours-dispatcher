@@ -543,6 +543,7 @@ function testMarkupAndAccessibility() {
   check('status is a polite live region', /id="status"[^>]*role="status"[^>]*aria-live="polite"/.test(html));
   check('transcript feed is a labelled log', /<div[^>]*class="feed"[^>]*role="log"[^>]*aria-label="Call transcript"/.test(html));
   check('example chips are grouped with four buttons', /id="chips"[^>]*role="group"/.test(html) && (html.match(/class="chip"/g) || []).length === 4);
+  check('callers are asked for made-up details', /please use a made-up name, number and address/.test(html));
   check('voice indicator exists in the status bar', /id="voice"/.test(html));
 }
 

@@ -3,6 +3,7 @@
  *   npx tsx scripts/selftest.ts
  */
 import {
+  recentJobs,
   bookJob,
   findSlots,
   jobById,
@@ -18,6 +19,7 @@ import type { AddressInfo } from 'node:net';
 import { Agent, toChatMessages, toChatRequestMessages } from '../src/agent.js';
 import { detectHazard } from '../src/safety.js';
 import { addressWasReadBack } from '../src/relay.js';
+import { maskPhone, publicEvent, publicJob } from '../src/privacy.js';
 import { runTool, type ToolContext } from '../src/tools.js';
 
 let failures = 0;
@@ -182,6 +184,13 @@ const first = await attempt({ urgency: 'emergency' });
 check('complete emergency books', first.booked === true, JSON.stringify(first));
 const again = await attempt({ urgency: 'emergency' });
 check('same visit is not booked twice on one call', again.booked === false && again.job_id === first.job_id);
+
+console.log('\npublic console privacy');
+const exposed = JSON.stringify(recentJobs(100).map(publicJob));
+check('job list has no phone, address or issue', !/555019999|Test Lane|dripping tap|caller_phone|address|issue/.test(exposed));
+check('phone numbers are masked', maskPhone('+15550199999') === '•••9999' && maskPhone('') === '');
+check('live call event hides the number', !JSON.stringify(publicEvent({ kind: 'call.started', callSid: 'x', from: '+15550199999', at: '' })).includes('5550199'));
+check('withheld number matches no jobs', jobsByPhone('').length === 0);
 
 console.log('\naddress read-back');
 check('unheard address is caught', !addressWasReadBack('16 Arwen Drive', ['May I have your name, please?', 'Which street?']));

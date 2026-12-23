@@ -142,6 +142,8 @@ Render's free plan supports WebSockets, sleeps after 15 minutes idle (first requ
 
 ## Abuse and cost control
 
+The console has no login. Its job and call lists mask phone numbers and leave out addresses and issue details. Transcripts and the live feed still show what callers say, so the demo page asks for made-up details.
+
 An endpoint that places calls for anyone is a toll-fraud magnet, so:
 
 - `/api/call-me` is allowlist-only (`DEMO_ALLOWED_NUMBERS`), rate-limited to five calls per hour, and disabled entirely when no allowlist is set.
@@ -161,6 +163,7 @@ src/
   safety.ts    gas / fire / CO detection that speaks 911 without the model
   db.ts        node:sqlite dispatch board: techs, slots, jobs, calls, turns
   sms.ts       Twilio Messages wrapper
+  privacy.ts   what the public console may see
   events.ts    in-process pub/sub feeding the console over SSE
 public/
   dashboard.html  ops console, no build step

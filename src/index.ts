@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
+import { maskPhone, publicEvent, publicJob } from './privacy.js';
 import { config, llmLabel, twilioConfigured, wsUrl } from './config.js';
 import * as store from './db.js';
 import { subscribe } from './events.js';
@@ -246,8 +247,10 @@ app.get('/health', async () => ({
 }));
 
 app.get('/api/stats', async () => store.stats());
-app.get('/api/jobs', async () => store.recentJobs(25));
-app.get('/api/calls', async () => store.recentCalls(15));
+app.get('/api/jobs', async () => store.recentJobs(25).map(publicJob));
+app.get('/api/calls', async () =>
+  store.recentCalls(15).map((call) => ({ ...call, from_number: maskPhone(call.from_number) })),
+);
 app.get('/api/calls/:sid', async (request, reply) => {
   const { sid } = request.params as { sid: string };
   return reply.send(store.transcript(sid));
@@ -266,7 +269,7 @@ app.get('/api/events', (request, reply) => {
   };
   send({ kind: 'hello', model: activeModel() });
 
-  const unsubscribe = subscribe(send);
+  const unsubscribe = subscribe((event) => send(publicEvent(event)));
   const heartbeat = setInterval(() => reply.raw.write(': ping\n\n'), 20_000);
 
   request.raw.on('close', () => {
