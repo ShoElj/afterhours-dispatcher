@@ -49,7 +49,7 @@ Start a new call. Answer one question at a time.
 
 If she asks for a callback number, say "Use the number I'm calling from."
 
-**On screen:** hold for two seconds on the new job on the dispatch board. Check that it says **60** Arwen Drive; if not, retake.
+**On screen:** hold for two seconds on the new job on the dispatch board and the "booked plumbing at…" line in the live call feed. That line must say **60** (or sixty) Arwen Drive; if not, retake.
 
 **Caption while she mentions the text:** "Text message simulated in this demo."
 
