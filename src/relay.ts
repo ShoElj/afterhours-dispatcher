@@ -498,7 +498,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
           kind: 'tool',
           callSid: session.callSid,
           name: call.name,
-          detail: summariseToolCall(call.name, call.args),
+          detail: summariseToolCall(call.name, call.args, result.output),
           at: new Date().toISOString(),
         });
 

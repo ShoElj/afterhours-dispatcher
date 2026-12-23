@@ -20,7 +20,7 @@ import { Agent, toChatMessages, toChatRequestMessages } from '../src/agent.js';
 import { detectHazard } from '../src/safety.js';
 import { addressWasReadBack } from '../src/relay.js';
 import { maskPhone, publicEvent, publicJob } from '../src/privacy.js';
-import { runTool, type ToolContext } from '../src/tools.js';
+import { runTool, summariseToolCall, type ToolContext } from '../src/tools.js';
 
 let failures = 0;
 
@@ -188,6 +188,8 @@ check('same visit is not booked twice on one call', again.booked === false && ag
 await attempt({ urgency: 'emergency', address: '6 Test Lane' });
 await attempt({ urgency: 'emergency', address: '7 Test Lane' });
 check('one call cannot flood the board', (await attempt({ urgency: 'emergency', address: '8 Test Lane' })).booked === false);
+
+check('console never calls a refused booking booked', !/^booked/.test(summariseToolCall('book_appointment', request, { booked: false, error: 'Details missing.' })) && /^booked/.test(summariseToolCall('book_appointment', request, { booked: true })));
 
 console.log('\npublic console privacy');
 const exposed = JSON.stringify(recentJobs(100).map(publicJob));

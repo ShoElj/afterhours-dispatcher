@@ -408,12 +408,20 @@ export async function runTool(
   }
 }
 
-export function summariseToolCall(name: string, args: Record<string, unknown>): string {
+export function summariseToolCall(
+  name: string,
+  args: Record<string, unknown>,
+  output?: unknown,
+): string {
   switch (name) {
     case 'find_appointments':
       return `checked ${String(args.trade)} board (${String(args.urgency)})`;
-    case 'book_appointment':
+    case 'book_appointment': {
+      const result = (output ?? {}) as { booked?: boolean; error?: string; already_booked?: boolean };
+      if (result.already_booked) return 'visit already on the board';
+      if (result.booked === false) return `booking held: ${result.error ?? 'not ready'}`;
       return `booked ${String(args.trade)} at ${String(args.address)}`;
+    }
     case 'send_confirmation_text':
       return `texted confirmation`;
     case 'get_service_pricing':

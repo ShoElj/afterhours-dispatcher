@@ -6,8 +6,7 @@ Built for the Zyrelyx Global AI Hackathon and the [Twilio Voice AI Hackathon](ht
 
 > **Talk to it in a browser:** https://afterhours-kjkx.onrender.com/demo (Web Speech API, no phone number needed; Chrome or Edge)
 > **Console:** https://afterhours-kjkx.onrender.com (live call feed + dispatch board)
-> **Call it:** `+1 (___) ___-____` *(placeholder — add your Twilio number before submission)*
-> **Watch:** `https://youtu.be/________` *(demo video, under 3 minutes)*
+> **Phone line:** built on Twilio Conversation Relay but not connected yet, so texts are simulated in the live demo.
 >
 > Hosted on Render's free tier, which sleeps after 15 minutes idle — the first request can take up to a minute to wake it.
 
