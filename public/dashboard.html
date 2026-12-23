@@ -139,6 +139,8 @@
   const jobsEl = document.getElementById('jobs');
   const state = document.getElementById('state');
   const dot = document.getElementById('dot');
+  /** Job fields come from whoever is on the line; never let them be markup. */
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   const money = (n) => '$' + Number(n || 0).toLocaleString();
 
   function addTurn(role, text, meta) {
@@ -196,9 +198,9 @@
         .map((j) => `
           <div class="job">
             <div>
-              <div class="who">${j.caller_name} <span class="tag ${j.urgency}">${j.urgency}</span></div>
-              <div class="meta">${j.id} · ${j.trade} · ${j.tech_name || 'unassigned'}</div>
-              <div class="meta">${j.when_human}</div>
+              <div class="who">${esc(j.caller_name)} <span class="tag ${esc(j.urgency)}">${esc(j.urgency)}</span></div>
+              <div class="meta">${esc(j.id)} · ${esc(j.trade)} · ${esc(j.tech_name || 'unassigned')}</div>
+              <div class="meta">${esc(j.when_human)}</div>
             </div>
             <div class="amt">${money(j.value_usd)}</div>
           </div>`)
