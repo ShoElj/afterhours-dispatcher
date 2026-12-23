@@ -108,8 +108,9 @@ hidden thinking pass switched off (`thinking_budget: 0`) because that pass was
 the biggest latency cost — measured steps now reply in ~1–2s instead of 4–5s+.
 
 **Guards outside the model.** `src/safety.ts` detects reported gas, fire or
-carbon monoxide and speaks the 911 line before the model is called.
-`book_appointment` refuses missing details, past or wrong-trade windows, routine
+carbon monoxide and speaks the 911 line without waiting for the model.
+`book_appointment` refuses missing details, an
+address the caller has not heard read back, past or wrong-trade windows, routine
 jobs with no window, and repeat bookings on one call. `npm run eval` scores the
 real model on nine scripted callers.
 

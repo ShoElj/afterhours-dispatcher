@@ -24,7 +24,7 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
 ## What it does on a call
 
 1. **Triages urgency** from natural speech: emergency (burst, flooding, sparking, no heat below freezing) vs urgent vs routine.
-2. **Applies safety rules first.** Report gas, fire or carbon monoxide and the server itself says "leave the building and call 911" before the model is even called, so a slow or failed model cannot delay it. It never talks a caller through mains wiring or a gas line.
+2. **Applies safety rules first.** Report gas, fire or carbon monoxide and the server itself says "leave the building and call 911" without waiting for the model, so a slow or failed model cannot delay it. It never talks a caller through mains wiring or a gas line.
 3. **Quotes real money.** Dispatch fee and typical repair range come from a tool call, never from the model's imagination — and every booking close states the dispatch fee if the caller has not heard it yet.
 4. **Books against a real dispatch board.** It can only offer windows that `find_appointments` returned, and a window is marked taken the moment it is booked — two callers cannot get the same slot.
 5. **Texts the confirmation** with job id, technician and window.
@@ -158,7 +158,7 @@ src/
   agent.ts     OpenAI Responses + Chat Completions streaming, tool loop (+ mock brain)
   prompt.ts    dispatcher system prompt and per-call context
   tools.ts     tool schemas, execution and booking guards
-  safety.ts    gas / fire / CO detection that speaks 911 before the model
+  safety.ts    gas / fire / CO detection that speaks 911 without the model
   db.ts        node:sqlite dispatch board: techs, slots, jobs, calls, turns
   sms.ts       Twilio Messages wrapper
   events.ts    in-process pub/sub feeding the console over SSE
@@ -180,7 +180,7 @@ docs/
 
 ## Design notes
 
-- **The prompt asks; the code enforces.** The model cannot book without a name, address and callback number, take a past window or another trade's window, turn a routine job into an emergency dispatch by forgetting the slot, or book the same visit twice on one call.
+- **The prompt asks; the code enforces.** The model cannot book without a name, address and callback number, book an address the caller has not heard read back, take a past window or another trade's window, turn a routine job into an emergency dispatch by forgetting the slot, or book the same visit twice on one call.
 - **A rate limit is temporary.** A busy model is skipped for 60 seconds while a fallback answers, then the preferred model is tried again.
 - **Interrupts are treated as real state, not noise.** When a caller barges in, the in-flight model stream is aborted and the transcript is truncated to exactly what was spoken. The model never continues a sentence the caller did not hear.
 - **Silence is handled twice.** Most voice agents leave dead air after a failed turn; this one nudges once, then ends the call politely so a real caller is not left listening to nothing.

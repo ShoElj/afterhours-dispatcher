@@ -2,8 +2,8 @@
  * Deterministic life-safety check on what the caller said.
  *
  * The prompt also asks the model to put 911 first, but a prompt is a request,
- * not a guarantee. The relay speaks this line before the model is consulted,
- * so a slow, rate-limited or wrong model cannot delay it.
+ * not a guarantee. The relay answers this turn itself, so a slow, rate-limited
+ * or wrong model cannot delay or garble it.
  */
 
 export type Hazard = 'gas' | 'carbon_monoxide' | 'fire';
@@ -44,22 +44,17 @@ export function detectHazard(callerText: string): Hazard | null {
 export function safetyLine(hazard: Hazard): string {
   switch (hazard) {
     case 'gas':
-      return "Leave the building now, don't touch any switches, and call 911 from outside.";
+      return "Leave the building now, don't touch any switches, and call 911 from outside. Is everyone out safely?";
     case 'carbon_monoxide':
-      return 'Get everyone outside into fresh air now, and call 911.';
+      return 'Get everyone outside into fresh air now, and call 911. Is everyone out safely?';
     case 'fire':
-      return 'Get everyone out of the building now, and call 911 from outside.';
+      return 'Get everyone out of the building now, and call 911 from outside. Is everyone out safely?';
   }
 }
 
-/** Appended to the instructions, never the transcript: Gemini drops the main
- *  prompt when a second system message appears mid-conversation. */
-export function safetyInstructions(hazard: Hazard, spokenThisTurn: boolean): string {
-  const line = safetyLine(hazard);
-  return spokenThisTurn
-    ? `# Safety line already spoken
-The caller just reported a life-safety hazard (${hazard}). The system has ALREADY said this to them at the start of your reply: "${line}"
-Your words are heard straight after it. Do not repeat it. Say one short sentence: ask whether everyone is out safely. Do not ask for an address, quote prices, or book anything in this reply.`
-    : `# Safety on this call
-The caller reported a life-safety hazard (${hazard}) earlier and was told: "${line}" Do not take booking details until they say they are safely outside. Never suggest they go back in or shut anything off themselves.`;
+/** Appended to the instructions on every later turn, never the transcript:
+ *  Gemini drops the main prompt when a second system message appears. */
+export function safetyInstructions(hazard: Hazard): string {
+  return `# Safety on this call
+The caller reported a life-safety hazard (${hazard}) earlier and was told: "${safetyLine(hazard)}" Do not repeat that line unless they are still inside. Do not take booking details until they say they are safely outside. Never suggest they go back in or shut anything off themselves.`;
 }

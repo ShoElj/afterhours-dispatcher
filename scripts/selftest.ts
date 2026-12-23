@@ -17,6 +17,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Agent, toChatMessages, toChatRequestMessages } from '../src/agent.js';
 import { detectHazard } from '../src/safety.js';
+import { addressWasReadBack } from '../src/relay.js';
 import { runTool, type ToolContext } from '../src/tools.js';
 
 let failures = 0;
@@ -181,6 +182,10 @@ const first = await attempt({ urgency: 'emergency' });
 check('complete emergency books', first.booked === true, JSON.stringify(first));
 const again = await attempt({ urgency: 'emergency' });
 check('same visit is not booked twice on one call', again.booked === false && again.job_id === first.job_id);
+
+console.log('\naddress read-back');
+check('unheard address is caught', !addressWasReadBack('16 Arwen Drive', ['May I have your name, please?', 'Which street?']));
+check('spoken address passes', addressWasReadBack('16 Arwen Drive', ['I have you at sixteen Arwen Drive. Is that right?']));
 
 console.log('\nboard over time');
 const later = new Date();

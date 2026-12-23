@@ -53,6 +53,8 @@ type Session = {
   turnCount: number;
   /** Set once the caller reports gas, CO or fire; the 911 line is spoken once. */
   hazard: Hazard | null;
+  /** turnSeq in which a booking was refused for lack of a read-back. */
+  readBackAskedAt: number | null;
   /** Monotonic per-call id stamped on browser-demo text frames. The page uses
    *  it to drop tail tokens from a reply the caller just interrupted. */
   turnSeq: number;
@@ -117,6 +119,37 @@ function feeWasMentioned(session: Session, fee: number): boolean {
     session.assistantText,
   ].join(' ');
   return pattern.test(spoken);
+}
+
+const STREET_FILLER =
+  /^(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|court|ct|place|pl|way|boulevard|blvd|apartment|apt|unit|suite|floor|north|south|east|west)$/;
+
+/** Speech-to-text mangles street names, so the caller must hear the address
+ *  before it is booked. True when no earlier reply contained the street name. */
+export function addressWasReadBack(address: string, agentReplies: string[]): boolean {
+  const words = address
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}']+/u)
+    .filter((word) => word.length > 2 && !/\d/.test(word) && !STREET_FILLER.test(word));
+  const spoken = agentReplies.join(' ').toLowerCase();
+  return words.length === 0 || words.some((word) => spoken.includes(word));
+}
+
+function needsReadBack(session: Session, args: Record<string, unknown>): boolean {
+  // Ask once. If the next turn still does not match (an odd spelling, say),
+  // let the booking through rather than trap a caller with a burst pipe.
+  if (session.readBackAskedAt !== null && session.readBackAskedAt < session.turnSeq) return false;
+  // Only replies before the caller's latest words count: they must have had a
+  // chance to correct it.
+  const lastCaller = session.conversation.findLastIndex((item) => item.role === 'user');
+  const replies = session.conversation
+    .slice(0, Math.max(0, lastCaller))
+    .filter((item) => item.role === 'assistant')
+    .map((item) => String(item.content ?? ''));
+  const address = String(args.address ?? '').trim();
+  if (!address || addressWasReadBack(address, replies)) return false;
+  session.readBackAskedAt = session.turnSeq;
+  return true;
 }
 
 function nowShiftedIso(): { now: Date } {
@@ -316,6 +349,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     transfer: null,
     turnCount: 0,
     hazard: null,
+    readBackAskedAt: null,
     turnSeq: 0,
     browserDemo: message.customParameters?.browserDemo === 'true',
     hardTimer: null,
@@ -384,25 +418,26 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
   let instructions = buildSystemPrompt(nowShiftedIso().now);
   const reported = session.hazard ? null : detectHazard(callerText);
   if (reported) {
-    // Spoken before the model is called, so 911 never waits on a provider.
+    // This turn never reaches the model, so 911 cannot wait on a provider.
     session.hazard = reported;
-    const line = `${safetyLine(reported)} `;
+    const line = safetyLine(reported);
     firstTokenAt = Date.now();
     session.assistantText = line;
+    session.conversation.push({ role: 'assistant', content: line });
     sendText(session.ws, line, false, browserTurn(session, turnId), tok);
     publish({
       kind: 'tool',
       callSid: session.callSid,
       name: 'safety_guard',
-      detail: `${reported.replace('_', ' ')} reported: 911 line spoken before the model`,
+      detail: `${reported.replace('_', ' ')} reported: 911 line spoken without the model`,
       at: new Date().toISOString(),
     });
+  } else if (session.hazard) {
+    instructions += `\n\n${safetyInstructions(session.hazard)}`;
   }
-  if (session.hazard) instructions += `\n\n${safetyInstructions(session.hazard, reported !== null)}`;
-  const guardText = session.assistantText;
 
   try {
-    await agent.runTurn(session.conversation, instructions, {
+    if (!reported) await agent.runTurn(session.conversation, instructions, {
       signal: abort.signal,
       onToken: (token) => {
         if (abort.signal.aborted) return;
@@ -412,7 +447,17 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
       },
       onTool: async (call: ToolInvocation) => {
         if (abort.signal.aborted) return { output: { aborted: true }, stop: true };
-        const result = await runTool(call.name, call.args, ctx);
+        const unread =
+          call.name === 'book_appointment' && !ctx.bookedJobId && needsReadBack(session, call.args);
+        const result = unread
+          ? {
+              output: {
+                booked: false,
+                error: 'The caller has not heard this address read back.',
+                next_step: 'Say the name and full address back, ask if it is right, and stop. Book after they confirm.',
+              },
+            }
+          : await runTool(call.name, call.args, ctx);
         session.bookedJobId = ctx.bookedJobId;
 
         publish({
@@ -469,11 +514,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
   } catch (error) {
     if (!(error instanceof TurnEnded)) {
       console.error('[relay] turn failed', error);
-      // After a safety line, asking the caller to repeat themselves would
-      // undercut it; keep them moving instead.
-      const line = reported
-        ? 'Is everyone out safely?'
-        : 'Sorry, I hit a snag on my end. Could you say that once more?';
+      const line = 'Sorry, I hit a snag on my end. Could you say that once more?';
       if (firstTokenAt === null) firstTokenAt = Date.now();
       session.assistantText += line;
       sendText(session.ws, line, false, browserTurn(session, turnId), tok);
@@ -497,8 +538,8 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
 
   // A model can finish cleanly with no words at all (empty completion, or the
   // tool-step cap). Dead air reads as a dropped call, so always say something.
-  if (!session.transfer && session.assistantText.trim() === guardText.trim()) {
-    const line = reported ? 'Is everyone out safely?' : "Sorry, I didn't catch that. Could you say it again?";
+  if (!session.transfer && !session.assistantText.trim()) {
+    const line = "Sorry, I didn't catch that. Could you say it again?";
     if (firstTokenAt === null) firstTokenAt = Date.now();
     session.assistantText += line;
     session.conversation.push({ role: 'assistant', content: line });

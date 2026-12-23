@@ -428,6 +428,7 @@ export class Agent {
       const delayMs = Number(process.env.MOCK_TOKEN_DELAY_MS ?? 0);
       if (!delayMs) {
         deps.onToken(text);
+        conversation.push({ role: 'assistant', content: text });
         return;
       }
       // Word-by-word pacing so barge-in can be exercised over a real socket.
@@ -436,6 +437,8 @@ export class Agent {
         deps.onToken(word);
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
+      // Same record the real providers keep; the read-back guard relies on it.
+      if (!deps.signal.aborted) conversation.push({ role: 'assistant', content: text });
     };
 
     if (!outputFor('find_appointments')) {
@@ -447,7 +450,7 @@ export class Agent {
       conversation.push({ type: 'function_call', call_id: 'mock-1', name: 'find_appointments', arguments: '{}' });
       conversation.push({ type: 'function_call_output', call_id: 'mock-1', output: JSON.stringify(result.output) });
       const tech = (result.output as any)?.on_call_technician ?? 'our on-call plumber';
-      await say(`I can have ${tech} at your place within ninety minutes.`);
+      await say(`I can have ${tech} at 14 Elm Street within ninety minutes. Is that address right?`);
       return;
     }
 
