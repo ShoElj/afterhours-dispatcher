@@ -24,7 +24,7 @@ AfterHours picks up, triages like a dispatcher, quotes the real published fee, c
 ## What it does on a call
 
 1. **Triages urgency** from natural speech: emergency (burst, flooding, sparking, no heat below freezing) vs urgent vs routine.
-2. **Applies safety rules first.** A gas smell gets "leave the building and call 911" before anything else. It never talks a caller through mains wiring or a gas line.
+2. **Applies safety rules first.** Report gas, fire or carbon monoxide and the server itself says "leave the building and call 911" before the model is even called, so a slow or failed model cannot delay it. It never talks a caller through mains wiring or a gas line.
 3. **Quotes real money.** Dispatch fee and typical repair range come from a tool call, never from the model's imagination — and every booking close states the dispatch fee if the caller has not heard it yet.
 4. **Books against a real dispatch board.** It can only offer windows that `find_appointments` returned, and a window is marked taken the moment it is booked — two callers cannot get the same slot.
 5. **Texts the confirmation** with job id, technician and window.
@@ -91,8 +91,11 @@ With no LLM key, the server runs a **scripted mock brain** — same WebSocket pr
 npm run simulate                 # scripted 4-turn emergency call
 npm run simulate "my breaker keeps tripping"
 npm run selftest                 # dispatch-board + transcript checks, no network
-npm run test                     # typecheck + browser-demo page state-machine checks
+npm run test                     # typecheck + selftest + browser-demo page checks
+npm run eval                     # score the real model on nine calls (needs an LLM key)
 ```
+
+`npm run eval` plays nine callers (burst pipe, corrected address, gas leak, discount pusher, prompt injection and more) through the real relay and scores what was said and what landed on the board. Add `--runs 3` to expose flakiness, `--pause 4000` for free-tier rate limits, and `--out docs/eval-results.md` to save the report. It refuses to score the mock brain.
 
 Barge-in can be checked over a real socket too. Start the server with `MOCK_TOKEN_DELAY_MS=200 SILENCE_PROMPT_MS=30000`, then `npm run integration` — it interrupts the agent mid-sentence and asserts the turn is truncated, persisted, and the session keeps working. `npm run browser:integration` (same running mock server) drives the `/demo` WebSocket protocol: greeting, turn tokens, the scripted booking close with its dispatch-fee disclosure, prompt-abort barge-in, push-to-talk interrupt, and the oversized-frame guard.
 
@@ -122,6 +125,7 @@ Open <http://localhost:8080> for the console: live transcript, tool calls, job b
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` | Needed for SMS and outbound demo calls. |
 | `ONCALL_PHONE` | Where a transfer lands. |
 | `VALIDATE_SIGNATURE` | Verifies `X-Twilio-Signature` on `/twiml`. Keep on. |
+| `BUSINESS_TIMEZONE` | Time zone for the greeting, "today" and the dispatch board. Defaults to `America/New_York`. |
 | `DB_PATH` | Point at a mounted volume in production so jobs survive redeploys. |
 | `DEMO_ALLOWED_NUMBERS` | Comma-separated allowlist for `/api/call-me`. Empty means outbound demo calls are refused. |
 
@@ -153,7 +157,8 @@ src/
   relay.ts     Conversation Relay session: turns, barge-in, silence, handoff
   agent.ts     OpenAI Responses + Chat Completions streaming, tool loop (+ mock brain)
   prompt.ts    dispatcher system prompt and per-call context
-  tools.ts     tool schemas and execution
+  tools.ts     tool schemas, execution and booking guards
+  safety.ts    gas / fire / CO detection that speaks 911 before the model
   db.ts        node:sqlite dispatch board: techs, slots, jobs, calls, turns
   sms.ts       Twilio Messages wrapper
   events.ts    in-process pub/sub feeding the console over SSE
@@ -162,7 +167,8 @@ public/
   demo.html       browser call demo using Web Speech API, no Twilio needed
 scripts/
   simulate.ts              speaks the relay protocol at a local server
-  selftest.ts              dispatch-board checks
+  selftest.ts              dispatch-board, safety, booking-guard and model-fallback checks
+  eval.ts                  scores the live model on nine scripted callers
   integration.ts           barge-in and session-recovery checks over a real socket
   demo-page-selftest.mjs   VM checks for the browser demo page state machine
   browser-integration.mjs  browser-relay protocol, fee disclosure and frame-limit checks
@@ -174,6 +180,8 @@ docs/
 
 ## Design notes
 
+- **The prompt asks; the code enforces.** The model cannot book without a name, address and callback number, take a past window or another trade's window, turn a routine job into an emergency dispatch by forgetting the slot, or book the same visit twice on one call.
+- **A rate limit is temporary.** A busy model is skipped for 60 seconds while a fallback answers, then the preferred model is tried again.
 - **Interrupts are treated as real state, not noise.** When a caller barges in, the in-flight model stream is aborted and the transcript is truncated to exactly what was spoken. The model never continues a sentence the caller did not hear.
 - **Silence is handled twice.** Most voice agents leave dead air after a failed turn; this one nudges once, then ends the call politely so a real caller is not left listening to nothing.
 - **Reconnects keep the session.** `applicationReconnect="true"` plus a `callSid`-keyed session means a dropped socket does not reset the conversation.

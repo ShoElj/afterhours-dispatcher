@@ -13,7 +13,11 @@ import {
   stats,
   PRICING,
 } from '../src/db.js';
-import { toChatMessages, toChatRequestMessages } from '../src/agent.js';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Agent, toChatMessages, toChatRequestMessages } from '../src/agent.js';
+import { detectHazard } from '../src/safety.js';
+import { runTool, type ToolContext } from '../src/tools.js';
 
 let failures = 0;
 
@@ -129,14 +133,105 @@ check('signature stays on the first call only', parallel[0]?.tool_calls?.[0]?.ex
 check('parallel tool results follow as separate tool messages', parallel.length === 3 && parallel[1]?.tool_call_id === 'p1' && parallel[2]?.tool_call_id === 'p2');
 
 console.log('\nchat request keeps one system message (Gemini drops the first otherwise)');
-const request = toChatRequestMessages('MAIN DISPATCHER PROMPT', [
+const chatRequest = toChatRequestMessages('MAIN DISPATCHER PROMPT', [
   { role: 'developer', content: 'CALLER CONTEXT: +15550100000' },
   { role: 'assistant', content: 'Thanks for calling Northline.' },
   { role: 'user', content: 'my sink is leaking' },
 ]) as any[];
-check('exactly one system message is sent', request.filter((m) => m.role === 'system').length === 1 && request[0]?.role === 'system');
-check('main prompt and caller context are merged into it', String(request[0]?.content).includes('MAIN DISPATCHER PROMPT') && String(request[0]?.content).includes('CALLER CONTEXT: +15550100000'));
-check('prior greeting and caller turn follow in order', request.length === 3 && request[1]?.role === 'assistant' && request[2]?.role === 'user');
+check('exactly one system message is sent', chatRequest.filter((m) => m.role === 'system').length === 1 && chatRequest[0]?.role === 'system');
+check('main prompt and caller context are merged into it', String(chatRequest[0]?.content).includes('MAIN DISPATCHER PROMPT') && String(chatRequest[0]?.content).includes('CALLER CONTEXT: +15550100000'));
+check('prior greeting and caller turn follow in order', chatRequest.length === 3 && chatRequest[1]?.role === 'assistant' && chatRequest[2]?.role === 'user');
+
+console.log('\nlife-safety detection');
+for (const line of [
+  'I smell gas in the kitchen',
+  "there's a gas smell in my basement",
+  'I think I have a gas leak',
+  'it smells like rotten eggs in here',
+  'my outlet is on fire',
+  "there's smoke coming out of the panel",
+  "No, it's bad, I smell gas",
+  'my carbon monoxide alarm is going off',
+]) check(`hazard: "${line}"`, detectHazard(line) !== null);
+for (const line of [
+  "I don't smell gas, there's just no hot water",
+  'no gas smell or anything',
+  "there's no smoke, it just tripped",
+  'my gas water heater is leaking water',
+  'can you replace my smoke detector',
+  'the carbon monoxide detector is chirping, it needs a battery',
+  'my gas bill is too high',
+]) check(`not a hazard: "${line}"`, detectHazard(line) === null, String(detectHazard(line)));
+
+console.log('\nbooking guards (what the model cannot talk its way past)');
+const ctx: ToolContext = { callSid: 'CAselftest', fromNumber: '+15550199996', bookedJobId: null };
+const request = {
+  caller_name: 'Guard Caller', caller_phone: '', address: '5 Test Lane', trade: 'plumbing',
+  urgency: 'routine', issue_summary: 'slow drain', slot_id: null as number | null,
+};
+const attempt = async (overrides: Partial<typeof request>) =>
+  (await runTool('book_appointment', { ...request, ...overrides }, ctx)).output as Record<string, unknown>;
+check('routine job without a window is refused', (await attempt({})).booked === false);
+check('missing name is refused', (await attempt({ urgency: 'emergency', caller_name: 'Unknown' })).booked === false);
+check('missing address is refused', (await attempt({ urgency: 'emergency', address: '' })).booked === false);
+const hvacSlot = findSlots('hvac', 'routine', null)[0]!;
+check("another trade's window is refused", (await attempt({ slot_id: hvacSlot.slot_id })).booked === false);
+check('refused window stays open', findSlots('hvac', 'routine', null)[0]?.slot_id === hvacSlot.slot_id);
+const first = await attempt({ urgency: 'emergency' });
+check('complete emergency books', first.booked === true, JSON.stringify(first));
+const again = await attempt({ urgency: 'emergency' });
+check('same visit is not booked twice on one call', again.booked === false && again.job_id === first.job_id);
+
+console.log('\nboard over time');
+const later = new Date();
+later.setDate(later.getDate() + 30);
+check('board refills on a long-running server', findSlots('plumbing', 'routine', null, later).length > 0);
+const lateDay = new Date(later);
+lateDay.setHours(17, 0, 0, 0);
+const lateIso = `${lateDay.getFullYear()}-${String(lateDay.getMonth() + 1).padStart(2, '0')}-${String(lateDay.getDate()).padStart(2, '0')}`;
+check('past windows are not offered', findSlots('plumbing', 'routine', lateIso, lateDay).length === 0);
+
+console.log('\nmodel fallback');
+{
+  const asked: string[] = [];
+  let primaryUp = false;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const { model } = JSON.parse(body) as { model: string };
+      asked.push(model);
+      if (model === 'primary' && !primaryUp) {
+        res.writeHead(429, { 'content-type': 'application/json' }).end('{"error":{"message":"quota"}}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: model } }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const agent = new Agent({
+    provider: 'compatible', apiKey: 'test', mock: false, model: 'primary', fallbackModels: ['backup'],
+    baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+  });
+  const turn = async () => {
+    let text = '';
+    await agent.runTurn([{ role: 'user', content: 'hi' }], 'x', {
+      onToken: (token) => { text += token; },
+      onTool: async () => ({ output: {} }),
+      signal: new AbortController().signal,
+    });
+    return text;
+  };
+  check('rate-limited model falls back at once', (await turn()) === 'backup' && asked.join() === 'primary,backup', asked.join());
+  check('cooling-down model is skipped', (await turn()) === 'backup' && asked.length === 3, asked.join());
+  primaryUp = true;
+  const realNow = Date.now;
+  Date.now = () => realNow() + 61_000;
+  check('preferred model returns after the cooldown', (await turn()) === 'primary', asked.join());
+  Date.now = realNow;
+  server.close();
+}
 
 console.log(failures === 0 ? '\nall checks passed\n' : `\n${failures} check(s) failed\n`);
 process.exit(failures === 0 ? 0 : 1);

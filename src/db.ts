@@ -113,6 +113,18 @@ export function normalizeUrgency(raw: string): Urgency {
   return 'routine';
 }
 
+/** Calendar day in the shop's time zone. toISOString() would give the UTC day. */
+export function localIsoDay(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/** A window is bookable until an hour before it starts. */
+function windowIsOpen(day: string, hour: number, now: Date): boolean {
+  const today = localIsoDay(now);
+  return day > today || (day === today && hour > now.getHours() + 1);
+}
+
 function dayLabel(isoDay: string): string {
   const date = new Date(`${isoDay}T12:00:00`);
   return date.toLocaleDateString('en-US', {
@@ -135,7 +147,12 @@ const TECH_SEED = [
   { name: 'Ana Souza', trade: 'hvac', phone: '+15550100016', onCall: 0 },
 ];
 
-function seedIfEmpty(): void {
+let seededThrough = '';
+
+/** Keeps the next five days on the board. Runs again when the date changes, so
+ *  a long-lived server never runs out of windows. */
+function ensureBoard(now: Date = new Date()): void {
+  if (seededThrough === localIsoDay(now)) return;
   const techCount = db.prepare('SELECT COUNT(*) AS n FROM techs').get() as { n: number };
   if (techCount.n === 0) {
     const insert = db.prepare(
@@ -144,36 +161,33 @@ function seedIfEmpty(): void {
     for (const tech of TECH_SEED) insert.run(tech.name, tech.trade, tech.phone, tech.onCall);
   }
 
-  const slotCount = db.prepare('SELECT COUNT(*) AS n FROM slots').get() as { n: number };
-  if (slotCount.n > 0) return;
-
   const techs = db.prepare('SELECT id, trade FROM techs ORDER BY id').all() as {
     id: number;
     trade: string;
   }[];
   const insert = db.prepare('INSERT INTO slots (trade, day, hour, tech_id) VALUES (?, ?, ?, ?)');
-  const today = new Date();
+  const hasDay = db.prepare('SELECT 1 FROM slots WHERE day = ? LIMIT 1');
 
   for (let offset = 0; offset < 5; offset += 1) {
-    const date = new Date(today);
-    date.setDate(today.getDate() + offset);
+    const date = new Date(now);
+    date.setDate(now.getDate() + offset);
     if (date.getDay() === 0) continue; // closed Sundays
-    const iso = date.toISOString().slice(0, 10);
+    const iso = localIsoDay(date);
+    if (hasDay.get(iso)) continue;
 
     for (const trade of TRADES) {
       const tradeTechs = techs.filter((t) => t.trade === trade);
       if (tradeTechs.length === 0) continue;
       for (const hour of [8, 10, 12, 14, 16]) {
-        // On day zero only offer windows that are still in the future.
-        if (offset === 0 && hour <= today.getHours() + 1) continue;
         const tech = tradeTechs[(hour / 2) % tradeTechs.length]!;
         insert.run(trade, iso, hour, tech.id);
       }
     }
   }
+  seededThrough = localIsoDay(now);
 }
 
-seedIfEmpty();
+ensureBoard();
 
 /* ------------------------------------------------------------------ *
  * Types
@@ -221,17 +235,24 @@ export function onCallTech(trade: Trade): { name: string; phone: string } | null
   return row ?? null;
 }
 
-export function findSlots(trade: Trade, urgency: Urgency, preferredDay: string | null): Slot[] {
+export function findSlots(
+  trade: Trade,
+  urgency: Urgency,
+  preferredDay: string | null,
+  now: Date = new Date(),
+): Slot[] {
+  ensureBoard(now);
   const rows = db
     .prepare(
       `SELECT s.id, s.day, s.hour, t.name AS tech
          FROM slots s JOIN techs t ON t.id = s.tech_id
         WHERE s.trade = ? AND s.booked = 0
+          AND s.day >= ?
           AND (? IS NULL OR s.day = ?)
         ORDER BY s.day, s.hour
-        LIMIT 6`,
+        LIMIT 12`,
     )
-    .all(trade, preferredDay, preferredDay) as {
+    .all(trade, localIsoDay(now), preferredDay, preferredDay) as {
     id: number;
     day: string;
     hour: number;
@@ -240,7 +261,8 @@ export function findSlots(trade: Trade, urgency: Urgency, preferredDay: string |
 
   // Emergencies don't wait for a window: they get the on-call tech.
   const limit = urgency === 'emergency' ? 1 : 3;
-  return rows.slice(0, limit).map((row) => ({
+  const open = rows.filter((row) => windowIsOpen(row.day, row.hour, now));
+  return open.slice(0, limit).map((row) => ({
     slot_id: row.id,
     day: row.day,
     day_label: dayLabel(row.day),
@@ -249,7 +271,7 @@ export function findSlots(trade: Trade, urgency: Urgency, preferredDay: string |
   }));
 }
 
-export function bookJob(input: {
+type BookingInput = {
   callerName: string;
   callerPhone: string;
   address: string;
@@ -257,16 +279,37 @@ export function bookJob(input: {
   issue: string;
   urgency: Urgency;
   slotId: number | null;
-}): BookedJob {
+};
+
+/** Consuming the window and writing the job succeed or fail together. */
+export function bookJob(input: BookingInput): BookedJob {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const job = insertJob(input);
+    db.exec('COMMIT');
+    return job;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function insertJob(input: BookingInput): BookedJob {
   const now = new Date().toISOString();
   const pricing = PRICING[input.trade];
   const value = pricing.dispatch + Math.round((pricing.low + pricing.high) / 2);
 
-  let day = now.slice(0, 10);
+  let day = localIsoDay(new Date());
   let hour: number | null = null;
   let techId: number | null = null;
   let techName = '';
   let whenSpoken = '';
+
+  // Without this, a routine job with a forgotten slot_id was silently promised
+  // to the on-call technician within ninety minutes.
+  if (input.urgency !== 'emergency' && input.slotId === null) {
+    throw new Error('A non-emergency visit needs a window the caller chose.');
+  }
 
   if (input.urgency === 'emergency' || input.slotId === null) {
     const onCall = onCallTech(input.trade);
@@ -278,10 +321,15 @@ export function bookJob(input: {
     whenSpoken = 'within the next ninety minutes, today';
   } else {
     const slot = db
-      .prepare('SELECT id, day, hour, tech_id FROM slots WHERE id = ? AND booked = 0')
-      .get(input.slotId) as { id: number; day: string; hour: number; tech_id: number } | undefined;
+      .prepare('SELECT id, day, hour, tech_id, trade FROM slots WHERE id = ? AND booked = 0')
+      .get(input.slotId) as { id: number; day: string; hour: number; tech_id: number; trade: string } | undefined;
 
-    if (!slot) throw new Error('That appointment window is no longer available.');
+    if (!slot || !windowIsOpen(slot.day, slot.hour, new Date())) {
+      throw new Error('That appointment window is no longer available.');
+    }
+    if (slot.trade !== input.trade) {
+      throw new Error(`That window belongs to a ${slot.trade} technician, not ${input.trade}.`);
+    }
 
     db.prepare('UPDATE slots SET booked = 1 WHERE id = ?').run(slot.id);
     day = slot.day;

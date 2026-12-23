@@ -101,10 +101,17 @@ Completions endpoint including Gemini's free tier
 scripted mock brain when no key is present. The relay keeps one provider-neutral
 transcript of assistant text, `function_call` and `function_call_output` items;
 the Chat Completions adapter converts it to system/user/assistant/tool messages
-at call time. Model fallbacks rotate on 404/429/503 (2.5 Flash → 3.5 Flash Lite
-→ 3.1 Flash Lite). The default Gemini model is `gemini-2.5-flash` with its
+at call time. Model fallbacks rotate on 404/429/5xx, timeouts and connection
+errors (2.5 Flash → 3.5 Flash Lite → 3.1 Flash Lite); a busy model is retried
+after 60 seconds. The default Gemini model is `gemini-2.5-flash` with its
 hidden thinking pass switched off (`thinking_budget: 0`) because that pass was
 the biggest latency cost — measured steps now reply in ~1–2s instead of 4–5s+.
+
+**Guards outside the model.** `src/safety.ts` detects reported gas, fire or
+carbon monoxide and speaks the 911 line before the model is called.
+`book_appointment` refuses missing details, past or wrong-trade windows, routine
+jobs with no window, and repeat bookings on one call. `npm run eval` scores the
+real model on nine scripted callers.
 
 **Tools** (`src/tools.ts`) are the only way the model can touch time or money:
 

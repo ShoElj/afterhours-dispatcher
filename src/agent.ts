@@ -24,6 +24,11 @@ type ChatMessage = Record<string, unknown>;
 
 const MAX_TOOL_STEPS = 4;
 
+/** How long a rate-limited or overloaded model is skipped before retrying it. */
+const MODEL_COOLDOWN_MS = 60_000;
+/** A caller will not wait longer than this for a provider to start answering. */
+const MODEL_TIMEOUT_MS = 12_000;
+
 type ModelCall = {
   call_id: string;
   name: string;
@@ -41,6 +46,8 @@ type ModelCall = {
 export class Agent {
   private client: OpenAI | null;
   private modelIndex = 0;
+  /** Model index → time it may be tried again (Infinity for a 404). */
+  private readonly blockedUntil = new Map<number, number>();
   private readonly models: string[];
   private readonly provider: 'openai' | 'chat' | 'mock';
   private readonly thinkingBudget: number | null;
@@ -65,14 +72,29 @@ export class Agent {
       this.client = null;
     } else if (opts.provider === 'openai') {
       this.provider = 'openai';
-      this.client = new OpenAI({ apiKey: opts.apiKey });
+      this.client = new OpenAI({ apiKey: opts.apiKey, ...this.clientLimits() });
     } else {
       this.provider = 'chat';
       this.client = new OpenAI({
         apiKey: opts.apiKey,
+        ...this.clientLimits(),
         ...(opts.baseURL ? { baseURL: opts.baseURL } : {}),
       });
     }
+  }
+
+  /** With a fallback available, switching model beats the SDK's own backoff,
+   *  which would leave the caller in silence while it retries a 429. */
+  private clientLimits(): { maxRetries: number; timeout: number } {
+    return { maxRetries: this.models.length > 1 ? 0 : 1, timeout: MODEL_TIMEOUT_MS };
+  }
+
+  /** Models to try this step, preferred first. If all are cooling down, try
+   *  them anyway: a likely failure is better than a certain one. */
+  private candidates(): number[] {
+    const all = this.models.map((_, index) => index);
+    const ready = all.filter((index) => (this.blockedUntil.get(index) ?? 0) <= Date.now());
+    return ready.length > 0 ? ready : all;
   }
 
   get activeModel(): string {
@@ -137,13 +159,14 @@ export class Agent {
     console.warn('[agent] hit max tool steps, ending turn');
   }
 
-  /** Rotates through configured models once if the default is unavailable. */
+  /** Tries each configured model in order, skipping any still cooling down. */
   private async createResponsesStream(
     conversation: Item[],
     instructions: string,
     signal: AbortSignal,
   ): Promise<AsyncIterable<unknown> | null> {
-    for (let attempt = this.modelIndex; attempt < this.models.length; attempt += 1) {
+    const candidates = this.candidates();
+    for (const [position, attempt] of candidates.entries()) {
       const model = this.models[attempt]!;
       try {
         const stream = await this.client!.responses.create(
@@ -159,7 +182,7 @@ export class Agent {
         this.modelIndex = attempt;
         return stream as unknown as AsyncIterable<unknown>;
       } catch (error) {
-        if (!this.shouldRotate(error, attempt)) throw error;
+        if (!this.shouldRotate(error, attempt, candidates[position + 1])) throw error;
       }
     }
     return null;
@@ -284,7 +307,8 @@ export class Agent {
       },
     }));
 
-    for (let attempt = this.modelIndex; attempt < this.models.length; attempt += 1) {
+    const candidates = this.candidates();
+    for (const [position, attempt] of candidates.entries()) {
       const model = this.models[attempt]!;
       try {
         // Gemini's OpenAI-compatible endpoint accepts google.thinking_config
@@ -305,7 +329,7 @@ export class Agent {
         this.modelIndex = attempt;
         return stream as unknown as AsyncIterable<unknown>;
       } catch (error) {
-        if (!this.shouldRotate(error, attempt)) throw error;
+        if (!this.shouldRotate(error, attempt, candidates[position + 1])) throw error;
       }
     }
     return null;
@@ -353,21 +377,25 @@ export class Agent {
 
   /** Retry on the next configured model when the current one is missing,
    *  rate-limited, or overloaded. */
-  private shouldRotate(error: unknown, attempt: number): boolean {
+  private shouldRotate(error: unknown, attempt: number, next: number | undefined): boolean {
     const status = (error as { status?: number }).status;
     const message = error instanceof Error ? error.message : String(error);
     const model = this.models[attempt];
     const retryable =
+      error instanceof OpenAI.APIConnectionError ||
       status === 404 ||
       status === 429 ||
-      status === 503 ||
+      (status !== undefined && status >= 500) ||
       /model|not found|quota|rate.?limit|unavailable|overloaded/i.test(message);
 
-    if (!retryable || attempt >= this.models.length - 1) {
+    if (retryable) {
+      this.blockedUntil.set(attempt, status === 404 ? Infinity : Date.now() + MODEL_COOLDOWN_MS);
+    }
+    if (!retryable || next === undefined) {
       console.error(`[agent] ${model} failed (${status ?? 'no status'}): ${message}`);
       return false;
     }
-    console.warn(`[agent] ${model} unavailable (${status ?? 'err'}), trying ${this.models[attempt + 1]}`);
+    console.warn(`[agent] ${model} unavailable (${status ?? 'err'}), trying ${this.models[next]}`);
     return true;
   }
 

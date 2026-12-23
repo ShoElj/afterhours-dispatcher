@@ -27,6 +27,11 @@ function list(value: string | undefined, fallback: string): string[] {
     .filter(Boolean);
 }
 
+/* The board, greeting and prompt all reason in the shop's local time. Cloud
+ * hosts run in UTC, which made a 9pm caller hear tomorrow's date. An explicit
+ * TZ still wins. */
+process.env.TZ ||= process.env.BUSINESS_TIMEZONE || 'America/New_York';
+
 const publicUrl = trimSlash(process.env.PUBLIC_URL ?? '');
 
 /* ------------------------------------------------------------------ *

@@ -4,6 +4,7 @@ import { buildCallContext, buildGreeting, buildSystemPrompt } from './prompt.js'
 import { runTool, summariseToolCall, type ToolContext } from './tools.js';
 import * as store from './db.js';
 import { config } from './config.js';
+import { detectHazard, safetyInstructions, safetyLine, type Hazard } from './safety.js';
 import { publish } from './events.js';
 
 const agent = new Agent({
@@ -50,6 +51,8 @@ type Session = {
   bookedJobId: string | null;
   transfer: { reason: string; summary: string } | null;
   turnCount: number;
+  /** Set once the caller reports gas, CO or fire; the 911 line is spoken once. */
+  hazard: Hazard | null;
   /** Monotonic per-call id stamped on browser-demo text frames. The page uses
    *  it to drop tail tokens from a reply the caller just interrupted. */
   turnSeq: number;
@@ -312,6 +315,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     bookedJobId: null,
     transfer: null,
     turnCount: 0,
+    hazard: null,
     turnSeq: 0,
     browserDemo: message.customParameters?.browserDemo === 'true',
     hardTimer: null,
@@ -377,8 +381,28 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     bookedJobId: session.bookedJobId,
   };
 
+  let instructions = buildSystemPrompt(nowShiftedIso().now);
+  const reported = session.hazard ? null : detectHazard(callerText);
+  if (reported) {
+    // Spoken before the model is called, so 911 never waits on a provider.
+    session.hazard = reported;
+    const line = `${safetyLine(reported)} `;
+    firstTokenAt = Date.now();
+    session.assistantText = line;
+    sendText(session.ws, line, false, browserTurn(session, turnId), tok);
+    publish({
+      kind: 'tool',
+      callSid: session.callSid,
+      name: 'safety_guard',
+      detail: `${reported.replace('_', ' ')} reported: 911 line spoken before the model`,
+      at: new Date().toISOString(),
+    });
+  }
+  if (session.hazard) instructions += `\n\n${safetyInstructions(session.hazard, reported !== null)}`;
+  const guardText = session.assistantText;
+
   try {
-    await agent.runTurn(session.conversation, buildSystemPrompt(nowShiftedIso().now), {
+    await agent.runTurn(session.conversation, instructions, {
       signal: abort.signal,
       onToken: (token) => {
         if (abort.signal.aborted) return;
@@ -445,7 +469,11 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
   } catch (error) {
     if (!(error instanceof TurnEnded)) {
       console.error('[relay] turn failed', error);
-      const line = 'Sorry, I hit a snag on my end. Could you say that once more?';
+      // After a safety line, asking the caller to repeat themselves would
+      // undercut it; keep them moving instead.
+      const line = reported
+        ? 'Is everyone out safely?'
+        : 'Sorry, I hit a snag on my end. Could you say that once more?';
       if (firstTokenAt === null) firstTokenAt = Date.now();
       session.assistantText += line;
       sendText(session.ws, line, false, browserTurn(session, turnId), tok);
@@ -465,6 +493,16 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     session.conversation.push({ role: 'assistant', content: bookingClose });
     if (firstTokenAt === null) firstTokenAt = Date.now();
     sendText(session.ws, prefix + bookingClose, false, browserTurn(session, turnId), tok);
+  }
+
+  // A model can finish cleanly with no words at all (empty completion, or the
+  // tool-step cap). Dead air reads as a dropped call, so always say something.
+  if (!session.transfer && session.assistantText.trim() === guardText.trim()) {
+    const line = reported ? 'Is everyone out safely?' : "Sorry, I didn't catch that. Could you say it again?";
+    if (firstTokenAt === null) firstTokenAt = Date.now();
+    session.assistantText += line;
+    session.conversation.push({ role: 'assistant', content: line });
+    sendText(session.ws, line, false, browserTurn(session, turnId), tok);
   }
 
   sendText(session.ws, '', true, browserTurn(session, turnId), tok);

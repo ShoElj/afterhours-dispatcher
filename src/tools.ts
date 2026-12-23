@@ -181,6 +181,19 @@ function normalizePhone(raw: string, fallback: string): string {
   return raw.startsWith('+') ? raw : `+${digits}`;
 }
 
+/** Reasons a booking must not be written yet, phrased as the next question to
+ *  ask. The prompt asks for these too; this is what makes it true. */
+function missingBookingDetail(args: Record<string, unknown>, phone: string): string | null {
+  const placeholder = /^(?:unknown|n\/?a|none|null|caller|customer|tbd|not (?:given|provided)|.*\bto confirm)?$/i;
+  if (placeholder.test(String(args.caller_name ?? '').trim())) return 'Ask for their name.';
+  const address = String(args.address ?? '').trim();
+  if (placeholder.test(address) || address.split(/\s+/).length < 2) {
+    return 'Ask for the street address, then read it back.';
+  }
+  if (phone.replace(/\D/g, '').length < 7) return 'Ask for a callback number.';
+  return null;
+}
+
 export async function runTool(
   name: string,
   rawArgs: Record<string, unknown>,
@@ -260,12 +273,32 @@ export async function runTool(
         typeof rawArgs.slot_id === 'number' && Number.isFinite(rawArgs.slot_id)
           ? rawArgs.slot_id
           : null;
+      const phone = normalizePhone(String(rawArgs.caller_phone ?? ''), ctx.fromNumber);
+      const address = String(rawArgs.address ?? '').trim();
+
+      const missing = missingBookingDetail(rawArgs, phone);
+      if (missing) return { output: { booked: false, error: 'Details missing.', next_step: missing } };
+
+      // "Great, thanks" after a booking sometimes makes a model book again.
+      const earlier = ctx.bookedJobId ? jobById(ctx.bookedJobId) : null;
+      if (earlier && earlier.trade === trade && earlier.address.toLowerCase() === address.toLowerCase()) {
+        return {
+          output: {
+            booked: false,
+            already_booked: true,
+            job_id: earlier.id,
+            technician: earlier.tech_name,
+            when: earlier.when_spoken,
+            next_step: 'This visit is already on the board. Do not book again; answer the caller.',
+          },
+        };
+      }
 
       try {
         const job = bookJob({
-          callerName: String(rawArgs.caller_name ?? 'Caller'),
-          callerPhone: normalizePhone(String(rawArgs.caller_phone ?? ''), ctx.fromNumber),
-          address: String(rawArgs.address ?? 'address to confirm'),
+          callerName: String(rawArgs.caller_name).trim(),
+          callerPhone: phone,
+          address,
           trade: trade as Trade,
           issue: String(rawArgs.issue_summary ?? ''),
           urgency,
