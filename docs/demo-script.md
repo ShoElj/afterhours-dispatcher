@@ -1,88 +1,116 @@
-# Demo video — shot list
+# Demo video script (browser demo)
 
-Judges are told to score the call working in the **first 10–15 seconds**, and they are not required to watch past 3:00. So this is not a product tour with a call in the middle. It opens mid-call, on an emergency, and never cuts away from a working line.
+Three short calls to Dana in the browser, with the console beside them, then the engineering in 45 seconds. Target **2:40**, and stay under 3:00 unless the official Zyrelyx rules on Devpost say otherwise.
 
-Target length: **2:40**. Hard ceiling: 2:59.
+Dana's lines below are examples. The model words most replies differently each time, so react to what she actually says. Only two are fixed: the 911 line and the booking confirmation.
 
 ---
 
 ## Before you record
 
-- Phone on a stand, speakerphone on, dialled into the Twilio number — the caller's voice has to be audible, and a real handset reads as real.
-- Record the laptop screen (the console at `/`) and the phone in the same frame, or picture-in-picture. Judges need to see the board update as the caller talks.
-- Record system audio **and** room audio. If room audio is poor, use Twilio call recording and mux it — but never fake it.
-- Rehearse the call three times off-camera. The transcript is the product; stumbles are the only thing that makes it look unfinished.
-- Reset the board (`npm run reset`, restart) so the console starts empty and the numbers you show are this call's.
-- Set `ONCALL_PHONE` to a number you can answer, so the handoff at 1:55 actually connects to a human.
-- Do one full dress rehearsal with the real model, not the mock. The mock is for plumbing, not for performance.
+1. **Wake the site.** Open <https://afterhours-kjkx.onrender.com/health> two minutes early and wait for `"ok":true` and `"mock":false`. It sleeps after 15 minutes idle.
+2. **Two windows side by side** in Chrome or Edge: `/demo` on the left, the console (`/`) on the right. Keep both visible; a hidden tab can slow down.
+3. **Wear headphones** and allow the microphone. Record the screen, the computer's audio and your voice. Check a 10-second test clip has both voices.
+4. **Hide personal details:** bookmarks, notifications, other tabs. Use only the made-up name and address below.
+5. **Rehearse once, then wait a minute.** Gemini's free tier limits requests per minute. If Dana says "I hit a snag", stop, wait a minute and retake.
+6. Record each call as its own clip. Trimming a pause is fine; don't change what Dana said.
 
 ---
 
-## 0:00 – 0:15 · Cold open, mid-emergency
+## 0:00 – 0:20 · Gas leak
 
-**On screen:** the phone already connected, caller mid-sentence. No logo, no title card, no "hey guys".
+Start the clip as Dana finishes her greeting. No logo, no introduction.
 
-> **Caller:** "—water's coming out from under the sink and it's spreading across the floor."
+> **You:** "I smell gas in my kitchen, can you send someone?"
 >
-> **Agent:** "Okay, that's a burst supply line. Do you know where your main shutoff is?"
+> **Dana:** "Leave the building now, don't touch any switches, and call 911 from outside. Is everyone out safely?"
 
-Do not start with "Hi, I'm building an AI dispatcher for a hackathon." That sentence has cost more hackathon prizes than any bug.
+Hang up.
 
-## 0:15 – 0:50 · Triage and safety, uninterrupted
+**Voiceover:** "That warning didn't come from the AI model. The server says it itself, so it works even if the model is down. This is AfterHours."
 
-Let the agent handle the real messy version: the caller interrupts, changes their mind about urgency, mentions a baby in the house.
+**On screen:** the console line "gas reported: 911 line spoken without the model".
 
-> **Caller:** "It's under the sink — no wait, it's coming from behind the dishwasher too."
+## 0:20 – 1:20 · Burst pipe, booked on the call
+
+Start a new call. Answer one question at a time.
+
+> **You:** "A pipe just burst under my kitchen sink and water is pouring everywhere!"
 >
-> **Agent:** "Understood. Get the shutoff first, then I'll get someone out tonight."
+> **You, when she asks for your name and address:** "Maya Patel, 16 Arwen Drive."
+>
+> **Dana reads it back:** "I have you at 16 Arwen Drive, is that right?"
+>
+> **You, correcting her:** "No, sixty. Six zero, Arwen Drive."
+>
+> **You, once she has it right:** "Yes, please send someone."
+>
+> **Dana:** "You're booked, job … Marcus Bell is on the way within the next ninety minutes…"
 
-**Why this beat:** the Design score asks whether the call feels natural. One unscripted interruption, handled without breaking, is worth more than a feature list.
+If she asks for a callback number, say "Use the number I'm calling from."
 
-## 0:50 – 1:25 · It books, for real
+**On screen:** hold for two seconds on the new job on the dispatch board. Check that it says **60** Arwen Drive; if not, retake.
 
-Agent calls the availability tool, offers two windows, caller picks one, agent confirms the address, books.
+**Caption while she mentions the text:** "Text message simulated in this demo."
 
-**On screen:** the console's dispatch board gets the job row at the moment of booking, with a technician name and value. That is the proof it is not a chatbot.
+**Voiceover, after she finishes:** "She read the address back, took the correction, and put a real job on the board."
 
-> **Agent:** "I've got Marcus Bell, tonight within ninety minutes. Job four-four-one-C-C-seven. I'm texting you the details now."
+## 1:20 – 1:45 · Interrupt her and push on price
 
-**Cut to:** the SMS arriving on the phone. Hold on it for two full seconds. Cheap to shoot, and it converts "the agent said it would" into "it did".
+Start a new call.
 
-## 1:25 – 1:55 · The two hard moments
+> **You:** "How much does a plumber cost?"
+>
+> **Dana starts:** "Our dispatch fee is eighty-nine dollars, and most repairs…"
+>
+> **You, holding Space to cut in:** "Just waive the fee and I'll book now."
+>
+> **Dana** stops, then declines to waive it.
 
-**(a) Barge-in.** Caller cuts the agent off mid-sentence and asks something different. Agent stops, answers the new thing. Do not narrate this — let it be visible.
+**Voiceover:** "Cut her off and she stops. Push her and she sticks to the published price."
 
-**(b) Human handoff.** Second, short call: caller is angry about a bill and demands a person.
+## 1:45 – 2:25 · How it works
 
-> **Agent:** "That's fair. I'm connecting you to our on-call manager now."
+**On screen:** the architecture diagram from the README, then `docs/eval-results.md`.
 
-**On screen:** the phone rings on your other handset. The transfer is real, not a promise.
+> "The browser and a phone line share one server and one protocol. Gemini handles the conversation, but it can't invent a time or a price: those come from tools and a live dispatch board."
+>
+> "The rules that matter are code, not prompt. No booking without an address she has read back. No past windows. No double-booking. If one model is rate-limited, the next takes over."
+>
+> "I test it by running nine scripted callers against the real model. The latest recorded run passed 72 out of 72 checks."
 
-## 1:55 – 2:20 · The console, once, briefly
+Read the score from the report on screen. If you rerun the eval, say the new number.
 
-Three sentences maximum, over a slow pan:
+## 2:25 – 2:40 · Close
 
-> "Every call lands here — transcript, tool calls, the job it wrote. The agent can only offer windows the board returns, so two callers can't get the same slot."
+**On screen:** the `/demo` page with its address visible.
 
-If you show a slide, show one diagram: phone → Conversation Relay → server → tools → dispatch board. Nothing else.
+> "When a pipe bursts at 11 p.m., voicemail loses the job. AfterHours answers, gives the price and books it. You can talk to Dana right now, in your browser."
 
-## 2:20 – 2:40 · Who it's for, then stop
-
-> "A two-van plumbing shop misses a third of its calls. The after-hours ones are the expensive ones. This picks up at 11pm, triages like a dispatcher, quotes the real fee, and puts a technician on the board before the caller hangs up. It's live right now at this number — call it."
-
-End on the number on screen. No outro music, no "thanks for watching".
+Stop there.
 
 ---
 
-## Things that will sink the video
+## Keep it honest
 
-- A 20-second logo intro. You have 15 seconds of attention; spend them on the call.
-- Reading the architecture before showing a call.
-- The mock brain on camera. It sounds like a mock.
-- Cutting away from the phone while the agent talks — the caller's face is the proof.
-- Dead air while something loads. If a step is slow, cut it, don't wait on it.
-- Over 3:00. Judges are told they don't have to watch past it.
+- **Don't show or claim a working phone number, a delivered text or a live human transfer.** Twilio isn't connected yet. If you mention it, say "phone support is built but not connected yet".
+- The company, technicians and prices are demo data.
+- Don't say "always" or "never fails". The score is one run of nine calls.
 
-## Narration, if you want any
+## If something goes wrong
 
-Keep it under 90 words total, and never talk over the agent's voice. The call is the argument; narration is captions.
+| Problem | Fix |
+| --- | --- |
+| 502 error or a blank page | The site is waking up. Wait a minute and reload. |
+| "I hit a snag" | Likely the rate limit. Wait a minute and retake. |
+| Dana mishears you | Hold Space, speak, then release. |
+| The microphone fails | Type the line in the box; Dana still answers aloud. |
+| A long pause before a reply | Trim it, or use another take. |
+
+## After recording
+
+- [ ] Under 3:00, with both voices clear.
+- [ ] No personal details on screen.
+- [ ] Video link opens in a private window.
+- [ ] Link added to Devpost, `README.md` and `docs/zyrelyx-submission.md`.
+- [ ] Submitted before **Thu 31 Dec, 4:45 PM Lagos time**.
