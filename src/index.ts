@@ -1,4 +1,4 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyRequest } from 'fastify';
 import websocket from '@fastify/websocket';
 import formbody from '@fastify/formbody';
 import twilio from 'twilio';
@@ -11,13 +11,26 @@ import { config, llmLabel, twilioConfigured, wsUrl } from './config.js';
 import * as store from './db.js';
 import { subscribe } from './events.js';
 import { buildGreeting } from './prompt.js';
-import { activeModel, activeProvider, handleRelayClose, handleRelayMessage, sessionCount } from './relay.js';
+import { activeModel, activeProvider, handleRelayClose, handleRelayMessage, hasSession, sessionCount } from './relay.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dashboardPath = join(here, '..', 'public', 'dashboard.html');
 const demoPath = join(here, '..', 'public', 'demo.html');
 
 const app = Fastify({ logger: false, trustProxy: true });
+
+// Last resort. Known bad input is handled where it arrives; if something
+// unforeseen slips through, one broken call must not hang up all the others.
+process.on('uncaughtException', (error) => console.error('[process] uncaught exception', error));
+process.on('unhandledRejection', (error) => console.error('[process] unhandled rejection', error));
+
+/** The visitor's address. X-Forwarded-For can be forged by the visitor, so on
+ *  Render use the header its Cloudflare edge overwrites. */
+function clientIp(request: FastifyRequest): string {
+  const edge = process.env.RENDER ? request.headers['cf-connecting-ip'] : undefined;
+  return (typeof edge === 'string' && edge) || request.ip || 'unknown';
+}
+
 await app.register(formbody);
 await app.register(websocket, { options: { maxPayload: 16 * 1024 } });
 
@@ -107,10 +120,14 @@ app.all('/twiml', async (request, reply) => {
 /** Called when Conversation Relay hands control back (transfer, silence, hangup). */
 app.all('/connect-action', async (request, reply) => {
   const body = (request.body ?? {}) as Record<string, string>;
+  const signature = request.headers['x-twilio-signature'];
+  if (!signatureValid(`${config.publicUrl}${request.url}`, body, typeof signature === 'string' ? signature : undefined)) {
+    return reply.code(403).send('Forbidden');
+  }
   const handoffRaw = body.HandoffData ?? body.handoffData ?? body.handoff_data ?? '';
   let handoff: { reason?: string; summary?: string; jobId?: string } = {};
   try {
-    handoff = handoffRaw ? (JSON.parse(handoffRaw) as typeof handoff) : {};
+    handoff = ((handoffRaw && JSON.parse(handoffRaw)) || {}) as typeof handoff;
   } catch {
     handoff = { reason: 'unparsed' };
   }
@@ -118,7 +135,9 @@ app.all('/connect-action', async (request, reply) => {
   console.log('[http] connect-action', JSON.stringify(handoff));
   const wantsHuman = handoff.reason !== 'caller_went_silent' && handoff.reason !== 'hangup';
 
-  if (wantsHuman && config.business.onCallPhone) {
+  // Never hand the manager's number to a request nobody could verify.
+  const verifiable = Boolean(config.twilio.authToken && config.publicUrl) || !config.validateSignature;
+  if (wantsHuman && verifiable && config.business.onCallPhone) {
     return reply.type('text/xml').send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Say voice="Polly.Joanna">Connecting you to our on-call manager now.</Say>
@@ -140,12 +159,16 @@ app.all('/connect-action', async (request, reply) => {
 
 const WS_MAX_FRAME_BYTES = 16 * 1024;
 const WS_MAX_SOCKETS = 80;
+const WS_MAX_SOCKETS_PER_IP = 8;
 const WS_MAX_CONNECTS_PER_IP = 24;
+const WS_SETUP_DEADLINE_MS = 10_000;
+const WS_PING_MS = 30_000;
 const WS_CONNECT_WINDOW_MS = 60_000;
 const WS_MAX_MESSAGES = 120;
 const WS_MESSAGE_WINDOW_MS = 10_000;
 
 const wsConnectsByIp = new Map<string, number[]>();
+const socketsByIp = new Map<string, number>();
 let activeSockets = 0;
 
 function allowWsConnect(ip: string): boolean {
@@ -170,12 +193,16 @@ function allowWsConnect(ip: string): boolean {
 
 app.register(async (instance) => {
   instance.get('/ws', { websocket: true }, (socket, request) => {
-    if (activeSockets >= WS_MAX_SOCKETS) {
+    // First, because a rejected socket can still emit an error.
+    socket.on('error', (error: Error) => console.error('[ws] socket error', error.message));
+    const ip = clientIp(request);
+    const openForIp = socketsByIp.get(ip) ?? 0;
+    if (activeSockets >= WS_MAX_SOCKETS || openForIp >= WS_MAX_SOCKETS_PER_IP) {
       console.warn('[ws] connection rejected: server busy');
       socket.close(1013, 'busy');
       return;
     }
-    if (!allowWsConnect(request.ip || 'unknown')) {
+    if (!allowWsConnect(ip)) {
       console.warn('[ws] connection rejected: rate limit');
       socket.close(1013, 'rate limited');
       return;
@@ -198,6 +225,18 @@ app.register(async (instance) => {
     }
 
     activeSockets += 1;
+    socketsByIp.set(ip, openForIp + 1);
+    // Idle and dead connections must not occupy a line a caller needs.
+    const setupDeadline = setTimeout(() => {
+      if (!hasSession(socket)) socket.close(1008, 'no call started');
+    }, WS_SETUP_DEADLINE_MS);
+    let answered = true;
+    socket.on('pong', () => { answered = true; });
+    const pinger = setInterval(() => {
+      if (!answered) return socket.terminate();
+      answered = false;
+      socket.ping();
+    }, WS_PING_MS);
     let released = false;
     let msgWindowStart = Date.now();
     let msgCount = 0;
@@ -224,10 +263,14 @@ app.register(async (instance) => {
       if (!released) {
         released = true;
         activeSockets -= 1;
+        const left = (socketsByIp.get(ip) ?? 1) - 1;
+        if (left > 0) socketsByIp.set(ip, left);
+        else socketsByIp.delete(ip);
+        clearTimeout(setupDeadline);
+        clearInterval(pinger);
       }
       handleRelayClose(socket);
     });
-    socket.on('error', (error: Error) => console.error('[ws] socket error', error.message));
   });
 });
 
@@ -256,7 +299,22 @@ app.get('/api/calls/:sid', async (request, reply) => {
   return reply.send(store.transcript(sid));
 });
 
+const STREAMS_MAX = 100;
+const STREAMS_MAX_PER_IP = 10;
+const STREAM_MAX_BACKLOG_BYTES = 1024 * 1024;
+const streamsByIp = new Map<string, number>();
+let activeStreams = 0;
+
 app.get('/api/events', (request, reply) => {
+  const ip = clientIp(request);
+  const openForIp = streamsByIp.get(ip) ?? 0;
+  if (activeStreams >= STREAMS_MAX || openForIp >= STREAMS_MAX_PER_IP) {
+    void reply.code(429).send({ error: 'Too many open consoles.' });
+    return;
+  }
+  activeStreams += 1;
+  streamsByIp.set(ip, openForIp + 1);
+  reply.hijack();
   reply.raw.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -265,6 +323,8 @@ app.get('/api/events', (request, reply) => {
   });
 
   const send = (payload: unknown) => {
+    // A viewer that stopped reading would otherwise buffer in memory forever.
+    if (reply.raw.writableLength > STREAM_MAX_BACKLOG_BYTES) return void reply.raw.destroy();
     reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
   send({ kind: 'hello', model: activeModel() });
@@ -272,7 +332,12 @@ app.get('/api/events', (request, reply) => {
   const unsubscribe = subscribe((event) => send(publicEvent(event)));
   const heartbeat = setInterval(() => reply.raw.write(': ping\n\n'), 20_000);
 
-  request.raw.on('close', () => {
+  reply.raw.on('error', () => reply.raw.destroy());
+  reply.raw.on('close', () => {
+    activeStreams -= 1;
+    const left = (streamsByIp.get(ip) ?? 1) - 1;
+    if (left > 0) streamsByIp.set(ip, left);
+    else streamsByIp.delete(ip);
     clearInterval(heartbeat);
     unsubscribe();
   });

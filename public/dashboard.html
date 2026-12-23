@@ -223,11 +223,15 @@
     es.onmessage = (event) => {
       let e;
       try { e = JSON.parse(event.data); } catch { return; }
+      // One call at a time in the live pane; a second caller must not mix in.
+      if ((e.kind === 'turn' || e.kind === 'tool') && e.callSid !== liveCallSid) return;
       switch (e.kind) {
         case 'hello':
           addSys('listening for calls · model ' + e.model);
           break;
         case 'call.started':
+          // Stay with the call on screen until it ends.
+          if (liveCallSid) { refreshStats(); break; }
           liveCallSid = e.callSid || null;
           feed.innerHTML = '';
           state.textContent = 'on call';
@@ -241,14 +245,14 @@
           addTool(e.detail, e.name === 'transfer_to_oncall' ? 'handoff' : '');
           break;
         case 'job.booked':
-          addTool('JOB BOOKED · ' + e.jobId + ' · ' + e.summary, 'booked');
+          if (e.callSid === liveCallSid) addTool('JOB BOOKED · ' + e.jobId + ' · ' + e.summary, 'booked');
           refreshStats();
           refreshJobs();
           break;
         case 'call.ended':
           // A close event from the previous call can arrive after a new call
           // has already started; do not mix it into the live call pane.
-          if (liveCallSid && e.callSid && e.callSid !== liveCallSid) break;
+          if (e.callSid !== liveCallSid) { refreshStats(); break; }
           liveCallSid = null;
           addSys('call ended · ' + e.outcome);
           state.textContent = 'idle';
@@ -260,6 +264,7 @@
     };
     es.onerror = () => {
       state.textContent = 'reconnecting';
+      liveCallSid = null; // its end may be missed while disconnected
       dot.classList.add('idle');
       setTimeout(() => { es.close(); connect(); }, 3000);
     };

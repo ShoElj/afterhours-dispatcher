@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { Agent, TurnEnded, type ToolInvocation } from './agent.js';
 import { buildCallContext, buildGreeting, buildSystemPrompt } from './prompt.js';
@@ -48,7 +49,13 @@ type Session = {
   silenceTimer: NodeJS.Timeout | null;
   nudges: number;
   ended: boolean;
-  bookedJobId: string | null;
+  tools: ToolContext;
+  /** Saying goodbye or handing off: nothing the caller says starts a new turn. */
+  closing: boolean;
+  /** Start times of recent caller turns, for the per-call rate limit. */
+  recentTurns: number[];
+  /** Holds a dropped phone call open so Twilio can reconnect it. */
+  graceTimer: NodeJS.Timeout | null;
   transfer: { reason: string; summary: string } | null;
   turnCount: number;
   /** Set once the caller reports gas, CO or fire; the 911 line is spoken once. */
@@ -69,6 +76,18 @@ const sessions = new Map<string, Session>();
 const MAX_CALL_MS = 15 * 60_000;
 const MAX_TURNS = 40;
 const MAX_PROMPT_CHARS = 2000;
+const MAX_TURNS_PER_MINUTE = 12;
+/** A model that freezes mid-stream must not leave the caller in silence. */
+const TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS) || 25_000;
+const RECONNECT_GRACE_MS = 15_000;
+/** Clients normally hang up on the end frame; this frees the line if not. */
+const CLOSE_AFTER_END_MS = 10_000;
+
+/** Socket fields are untrusted JSON. String({toString: 1}) throws, so only
+ *  real strings are accepted. */
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
 
 /** A spoken promise to hand off must be backed by a real handoff. */
 const TRANSFER_PROMISE = /\b(?:connecting you|transferring you|handing you (?:to|over to)|putting you through)\b/i;
@@ -255,7 +274,8 @@ function scheduleSilenceCheck(session: Session, delayMs: number = silenceDelay(s
 
 /** Polite hard-stop used by the max-turn and max-duration guards. */
 function wrapUpSession(session: Session, reason: string, line: string, turnToken?: string): void {
-  if (session.ended) return;
+  if (session.ended || session.closing) return;
+  session.closing = true;
   clearSilence(session);
   session.abort?.abort();
   session.abort = null;
@@ -301,27 +321,36 @@ function endSession(session: Session, reason: string): void {
       reason: session.transfer?.reason ?? reason,
       summary: session.transfer?.summary ?? 'Call completed by the automated dispatcher.',
       transferred: Boolean(session.transfer),
-      jobId: session.bookedJobId,
+      jobId: session.tools.bookedJobId,
       model: agent.activeModel,
     }),
   });
+  const { ws } = session;
+  setTimeout(() => ws.close(1000), CLOSE_AFTER_END_MS).unref();
 }
 
 function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean): Session {
-  const callSid = String(message.callSid ?? `unknown-${Date.now()}`).slice(0, 80);
+  let callSid = text(message.callSid).slice(0, 80) || `unknown-${Date.now()}`;
   const existing = sessions.get(callSid);
 
-  if (existing && isReconnect) {
+  // Call ids are visible on the public console, so knowing one must not be
+  // enough to take over a live call: only a dropped phone call can resume.
+  const resumable = existing && !existing.browserDemo && !existing.ended && existing.graceTimer;
+  if (resumable && isReconnect) {
+    clearTimeout(existing.graceTimer!);
+    existing.graceTimer = null;
     // Twilio replays buffered events after a drop; keep the transcript we have.
     existing.ws = ws;
     existing.nudges = 0;
-    existing.ended = false;
     console.log(`[relay] reconnect for ${callSid} (attempt ${message.reconnectAttempt ?? 1})`);
     scheduleSilenceCheck(existing);
     return existing;
   }
 
-  const from = String(message.from ?? '').slice(0, 32);
+  // Likewise an id already used cannot be reused to edit that call's record.
+  if (existing || store.callExists(callSid)) callSid += `-${randomUUID().slice(0, 8)}`;
+
+  const from = text(message.from).slice(0, 32);
   const context = buildCallContext({
     fromNumber: from,
     existingJobs: store
@@ -345,7 +374,10 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
     silenceTimer: null,
     nudges: 0,
     ended: false,
-    bookedJobId: null,
+    tools: { callSid, fromNumber: from, bookedJobId: null, bookings: 0, resends: 0 },
+    closing: false,
+    recentTurns: [],
+    graceTimer: null,
     transfer: null,
     turnCount: 0,
     hazard: null,
@@ -373,7 +405,7 @@ function startSession(ws: WebSocket, message: RelayMessage, isReconnect: boolean
 }
 
 async function runTurn(session: Session, callerText: string, turnToken?: string): Promise<void> {
-  if (session.ended) return;
+  if (session.ended || session.closing) return;
 
   clearSilence(session);
   session.abort?.abort();
@@ -409,11 +441,14 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     return;
   }
 
-  const ctx: ToolContext = {
-    callSid: session.callSid,
-    fromNumber: session.from,
-    bookedJobId: session.bookedJobId,
-  };
+  // Counted up front: an interrupted turn has already cost a model request.
+  session.turnCount += 1;
+  const ctx = session.tools;
+  let timedOut = false;
+  const watchdog = setTimeout(() => {
+    timedOut = true;
+    abort.abort();
+  }, TURN_TIMEOUT_MS);
 
   let instructions = buildSystemPrompt(nowShiftedIso().now);
   const reported = session.hazard ? null : detectHazard(callerText);
@@ -448,7 +483,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
       onTool: async (call: ToolInvocation) => {
         if (abort.signal.aborted) return { output: { aborted: true }, stop: true };
         const unread =
-          call.name === 'book_appointment' && !ctx.bookedJobId && needsReadBack(session, call.args);
+          call.name === 'book_appointment' && needsReadBack(session, call.args);
         const result = unread
           ? {
               output: {
@@ -458,7 +493,6 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
               },
             }
           : await runTool(call.name, call.args, ctx);
-        session.bookedJobId = ctx.bookedJobId;
 
         publish({
           kind: 'tool',
@@ -512,7 +546,9 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
       },
     });
   } catch (error) {
-    if (!(error instanceof TurnEnded)) {
+    // An interruption before the first word also lands here; it is not a fault.
+    const interrupted = abort.signal.aborted && !timedOut;
+    if (!interrupted && !timedOut && !(error instanceof TurnEnded)) {
       console.error('[relay] turn failed', error);
       const line = 'Sorry, I hit a snag on my end. Could you say that once more?';
       if (firstTokenAt === null) firstTokenAt = Date.now();
@@ -520,11 +556,21 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
       sendText(session.ws, line, false, browserTurn(session, turnId), tok);
     }
   } finally {
+    clearTimeout(watchdog);
     if (session.abort === abort) session.abort = null;
   }
 
   // Interrupted: playback was already cut, so do not close the utterance.
-  if (abort.signal.aborted) return;
+  if (abort.signal.aborted && !timedOut) return;
+
+  if (timedOut && !bookingClose) {
+    console.error(`[relay] model gave no complete reply in ${TURN_TIMEOUT_MS}ms (${session.callSid})`);
+    const line = `${session.assistantText ? ' ' : ''}Sorry, I hit a snag on my end. Could you say that once more?`;
+    session.assistantText += line;
+    session.conversation.push({ role: 'assistant', content: session.assistantText });
+    if (firstTokenAt === null) firstTokenAt = Date.now();
+    sendText(session.ws, line, false, browserTurn(session, turnId), tok);
+  }
 
   if (bookingClose) {
     // Stream the scripted confirmation as the tail of this agent turn, then
@@ -563,7 +609,6 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
     });
   }
   session.assistantText = '';
-  session.turnCount += 1;
 
   // Gemini sometimes says "I'm connecting you" without calling the handoff
   // tool. Honour what the caller heard: treat an explicit transfer promise as
@@ -577,6 +622,7 @@ async function runTurn(session: Session, callerText: string, turnToken?: string)
   }
 
   if (session.transfer) {
+    session.closing = true;
     // Send the handoff line as a complete utterance so every client speaks and
     // shows it before the end frame (Twilio dials the on-call human from the
     // <Connect> action; the browser demo has no human line to dial).
@@ -638,17 +684,21 @@ function handleInterrupt(session: Session, utterance: string): void {
   scheduleSilenceCheck(session);
 }
 
+/** Entry point for every socket frame. Nothing thrown here may escape: an
+ *  exception in a socket handler ends the process, and every call with it. */
 export function handleRelayMessage(ws: WebSocket, raw: string): void {
-  let message: RelayMessage;
   try {
-    message = JSON.parse(raw) as RelayMessage;
-  } catch {
-    console.warn('[relay] unparseable message');
-    return;
+    const message = JSON.parse(raw) as RelayMessage | null;
+    if (message && typeof message === 'object') dispatchMessage(ws, message);
+  } catch (error) {
+    console.warn('[relay] message ignored:', error instanceof Error ? error.message : error);
   }
+}
 
+function dispatchMessage(ws: WebSocket, message: RelayMessage): void {
   switch (message.type) {
     case 'setup': {
+      if (findSessionBySocket(ws)) return; // one call per connection
       const session = startSession(ws, message, message.connectionType === 'reconnect');
       if (message.connectionType === 'reconnect') {
         const turnId = ++session.turnSeq;
@@ -676,10 +726,21 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
 
     case 'prompt': {
       if (message.last !== true) return; // partial transcripts are ignored
-      const session = sessions.get(String(message.callSid ?? '')) ?? findSessionBySocket(ws);
-      if (!session) return;
-      const text = String(message.voicePrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS);
-      if (!text) return;
+      const session = findSessionBySocket(ws);
+      if (!session || session.ended || session.closing) return;
+      const spoken = text(message.voicePrompt).trim().slice(0, MAX_PROMPT_CHARS);
+      if (!spoken) return;
+      const inputToken = session.browserDemo ? text(message.turnToken).slice(0, 80) : '';
+      const turnToken = inputToken || undefined;
+
+      const now = Date.now();
+      session.recentTurns = session.recentTurns.filter((at) => now - at < 60_000);
+      if (session.recentTurns.length >= MAX_TURNS_PER_MINUTE) {
+        const line = 'One moment. Please slow down a little so I can keep up.';
+        sendText(ws, line, true, browserTurn(session, ++session.turnSeq), turnToken);
+        return;
+      }
+      session.recentTurns.push(now);
       // The browser page can drop stale tokens itself, so a new caller turn
       // aborts any reply still streaming right now instead of waiting for its
       // tail to finish and delaying the new answer. (Twilio's Conversation
@@ -689,17 +750,15 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
         session.abort.abort();
         session.abort = null;
       }
-      const inputToken = session.browserDemo ? String(message.turnToken ?? '').slice(0, 80) : '';
-      const turnToken = inputToken || undefined;
       session.chain = session.chain
-        .then(() => runTurn(session, text, turnToken))
+        .then(() => runTurn(session, spoken, turnToken))
         .catch((error) => console.error('[relay] queued turn failed', error));
       break;
     }
 
     case 'interrupt': {
       const session = findSessionBySocket(ws);
-      if (session) handleInterrupt(session, String(message.utteranceUntilInterrupt ?? ''));
+      if (session) handleInterrupt(session, text(message.utteranceUntilInterrupt));
       break;
     }
 
@@ -710,7 +769,7 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
           kind: 'tool',
           callSid: session.callSid,
           name: 'dtmf',
-          detail: `key ${message.digit}`,
+          detail: `key ${text(message.digit).slice(0, 1)}`,
           at: new Date().toISOString(),
         });
       }
@@ -718,7 +777,7 @@ export function handleRelayMessage(ws: WebSocket, raw: string): void {
     }
 
     case 'error': {
-      console.error('[relay] twilio error:', message.description);
+      console.error('[relay] twilio error:', text(message.description).slice(0, 200));
       break;
     }
 
@@ -738,14 +797,26 @@ export function handleRelayClose(ws: WebSocket): void {
   const session = findSessionBySocket(ws);
   if (!session) return;
   clearSilence(session);
+  session.abort?.abort();
+
+  // Phone calls can drop and reconnect on a new socket; browser calls cannot.
+  if (!session.browserDemo && !session.ended && !session.closing) {
+    session.graceTimer ??= setTimeout(() => finishSession(session), RECONNECT_GRACE_MS);
+    session.graceTimer.unref();
+    return;
+  }
+  finishSession(session);
+}
+
+function finishSession(session: Session): void {
+  if (session.graceTimer) clearTimeout(session.graceTimer);
   if (session.hardTimer) {
     clearTimeout(session.hardTimer);
     session.hardTimer = null;
   }
-  session.abort?.abort();
 
   if (!session.ended) {
-    const outcome = session.transfer ? 'transferred' : session.bookedJobId ? 'booked' : 'hung_up';
+    const outcome = session.transfer ? 'transferred' : session.tools.bookedJobId ? 'booked' : 'hung_up';
     store.endCall(session.callSid, outcome);
     publish({ kind: 'call.ended', callSid: session.callSid, outcome, at: new Date().toISOString() });
   }
@@ -754,6 +825,10 @@ export function handleRelayClose(ws: WebSocket): void {
 
   sessions.delete(session.callSid);
   console.log(`[relay] call ${session.callSid} closed`);
+}
+
+export function hasSession(ws: WebSocket): boolean {
+  return findSessionBySocket(ws) !== undefined;
 }
 
 export function sessionCount(): number {

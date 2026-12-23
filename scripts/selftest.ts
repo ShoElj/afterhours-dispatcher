@@ -167,7 +167,7 @@ for (const line of [
 ]) check(`not a hazard: "${line}"`, detectHazard(line) === null, String(detectHazard(line)));
 
 console.log('\nbooking guards (what the model cannot talk its way past)');
-const ctx: ToolContext = { callSid: 'CAselftest', fromNumber: '+15550199996', bookedJobId: null };
+const ctx: ToolContext = { callSid: 'CAselftest', fromNumber: '+15550199996', bookedJobId: null, bookings: 0, resends: 0 };
 const request = {
   caller_name: 'Guard Caller', caller_phone: '', address: '5 Test Lane', trade: 'plumbing',
   urgency: 'routine', issue_summary: 'slow drain', slot_id: null as number | null,
@@ -184,6 +184,10 @@ const first = await attempt({ urgency: 'emergency' });
 check('complete emergency books', first.booked === true, JSON.stringify(first));
 const again = await attempt({ urgency: 'emergency' });
 check('same visit is not booked twice on one call', again.booked === false && again.job_id === first.job_id);
+
+await attempt({ urgency: 'emergency', address: '6 Test Lane' });
+await attempt({ urgency: 'emergency', address: '7 Test Lane' });
+check('one call cannot flood the board', (await attempt({ urgency: 'emergency', address: '8 Test Lane' })).booked === false);
 
 console.log('\npublic console privacy');
 const exposed = JSON.stringify(recentJobs(100).map(publicJob));

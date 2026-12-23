@@ -437,6 +437,10 @@ export function techPhoneFor(jobId: string): string | null {
   return row?.phone ?? null;
 }
 
+export function callExists(callSid: string): boolean {
+  return db.prepare('SELECT 1 FROM calls WHERE call_sid = ?').get(callSid) !== undefined;
+}
+
 export function startCall(callSid: string, from: string): void {
   db.prepare(
     'INSERT OR IGNORE INTO calls (call_sid, from_number, started_at) VALUES (?, ?, ?)',

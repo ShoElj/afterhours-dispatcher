@@ -20,7 +20,7 @@ export type DispatcherEvent =
 /** Fan-out for the live dashboard. In-memory only: a single Railway instance
  *  is the demo target, and a dropped dashboard just reconnects. */
 const bus = new EventEmitter();
-bus.setMaxListeners(50);
+bus.setMaxListeners(120); // console streams are capped at 100 in index.ts
 
 export function publish(event: DispatcherEvent): void {
   bus.emit('event', event);

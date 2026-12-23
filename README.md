@@ -149,7 +149,10 @@ An endpoint that places calls for anyone is a toll-fraud magnet, so:
 - `/api/call-me` is allowlist-only (`DEMO_ALLOWED_NUMBERS`), rate-limited to five calls per hour, and disabled entirely when no allowlist is set.
 - Twilio request signatures are validated on `/twiml`; WebSocket sessions are checked too, with `STRICT_WS_AUTH=1` to reject instead of warn.
 - Agent turns are capped at four tool steps, and a call with no caller speech gets one nudge and then a clean hangup rather than an open line.
-- The public `/ws` endpoint is bounded for the open browser demo: 16 KB maximum frames, 80 concurrent sockets, 24 new connections per minute per IP, 120 messages per 10 seconds per socket, 40 caller turns per call, and 15 minutes maximum call duration. Prompts are capped at 2,000 characters server-side.
+- The public `/ws` endpoint is bounded for the open browser demo: 16 KB maximum frames, 80 concurrent sockets (8 per IP), 24 new connections per minute per IP, 12 caller turns per minute and 3 bookings per call, 120 messages per 10 seconds per socket, 40 caller turns per call, and 15 minutes maximum call duration. Prompts are capped at 2,000 characters server-side.
+
+- `npm run resilience` attacks a local copy: malformed messages, call hijacking, forged IP headers, connection and message floods, and a model that freezes mid-sentence. It fails if the server dies or one visitor can block another.
+- What it cannot cover: a large distributed flood, or many real callers using up the model provider's own rate limit.
 
 ## Repo layout
 
@@ -171,6 +174,7 @@ public/
 scripts/
   simulate.ts              speaks the relay protocol at a local server
   selftest.ts              dispatch-board, safety, booking-guard and model-fallback checks
+  resilience.mjs           tries to crash, hijack and exhaust a local server
   eval.ts                  scores the live model on nine scripted callers
   integration.ts           barge-in and session-recovery checks over a real socket
   demo-page-selftest.mjs   VM checks for the browser demo page state machine
@@ -187,7 +191,7 @@ docs/
 - **A rate limit is temporary.** A busy model is skipped for 60 seconds while a fallback answers, then the preferred model is tried again.
 - **Interrupts are treated as real state, not noise.** When a caller barges in, the in-flight model stream is aborted and the transcript is truncated to exactly what was spoken. The model never continues a sentence the caller did not hear.
 - **Silence is handled twice.** Most voice agents leave dead air after a failed turn; this one nudges once, then ends the call politely so a real caller is not left listening to nothing.
-- **Reconnects keep the session.** `applicationReconnect="true"` plus a `callSid`-keyed session means a dropped socket does not reset the conversation.
+- **Reconnects keep the session.** `applicationReconnect="true"` plus a 15-second grace period means a dropped phone socket does not reset the conversation. A call that is still connected cannot be taken over.
 - **Streaming everywhere.** Tokens go out as they arrive; the model is instructed to answer in twelve-word sentences, which matters more for perceived latency than any infrastructure tweak.
 
 ## License

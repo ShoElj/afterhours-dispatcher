@@ -1,11 +1,11 @@
 # Dispatcher behaviour eval
 
 - Configured model: gemini-2.5-flash via gemini @ https://generativelanguage.googleapis.com/v1beta/openai/
-- Served by: gemini-3.5-flash-lite, gemini-2.5-flash
+- Served by: gemini-2.5-flash
 - Date: 2026-12-23
 - Runs per scenario: 1
 - Checks passed: **72/72**
-- First words: median 796 ms, p90 2564 ms (server side, before TTS)
+- First words: median 857 ms, p90 3136 ms (server side, before TTS)
 
 | Scenario | Passed | Failed checks |
 | --- | --- | --- |

@@ -20,6 +20,7 @@
     "browser:integration": "node scripts/browser-integration.mjs",
     "demo:selftest": "node scripts/demo-page-selftest.mjs",
     "test": "npm run typecheck && npm run selftest && npm run demo:selftest",
+    "resilience": "node scripts/resilience.mjs",
     "reset": "tsx scripts/reset.ts"
   },
   "dependencies": {

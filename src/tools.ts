@@ -19,7 +19,13 @@ export type ToolContext = {
   fromNumber: string;
   /** Set by the relay once a job exists on this call. */
   bookedJobId: string | null;
+  /** Per-call totals, so one caller cannot empty the board or spam texts. */
+  bookings: number;
+  resends: number;
 };
+
+const MAX_BOOKINGS_PER_CALL = 3;
+const MAX_RESENDS_PER_CALL = 2;
 
 export type ToolOutcome = {
   output: unknown;
@@ -294,6 +300,16 @@ export async function runTool(
         };
       }
 
+      if (ctx.bookings >= MAX_BOOKINGS_PER_CALL) {
+        return {
+          output: {
+            booked: false,
+            error: 'Booking limit reached for this call.',
+            next_step: 'Say you cannot add more visits on this call and offer the on-call manager.',
+          },
+        };
+      }
+
       try {
         const job = bookJob({
           callerName: String(rawArgs.caller_name).trim(),
@@ -306,6 +322,7 @@ export async function runTool(
         });
 
         ctx.bookedJobId = job.id;
+        ctx.bookings += 1;
 
         // Text the confirmation as part of booking so the caller gets it in the
         // same turn. One fewer model round trip, and the text never depends on
@@ -347,6 +364,10 @@ export async function runTool(
       if (!job) {
         return { output: { sent: false, error: 'No matching job. Book first.' } };
       }
+      if (ctx.resends >= MAX_RESENDS_PER_CALL) {
+        return { output: { sent: false, error: 'Already resent. Read the job details out loud instead.' } };
+      }
+      ctx.resends += 1;
       const body = confirmationBody(job);
       const result = await sendJobConfirmation(job.caller_phone, job.id, body);
       return {
